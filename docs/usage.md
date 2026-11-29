@@ -77,7 +77,7 @@ FTXUI_DIR=/opt/ftxui/lib/cmake/ftxui
 
 `TRACE` 是第一份快照，默认 `$WORK/trace.tsv`。其他启动取得的同构建快照可写成 `EXTRA_TRACES=(/data/second.tsv /data/third.tsv)`。`FORCE_CONFIG` 可指向每行一个 `CONFIG_名称=y/m/n` 赋值的文件。`DEPENDENCY_GRAPH` 可指定同一源码、架构和基线的解析器导出文件；留空时，主机通过 `uv` 运行外部解析器生成依赖图。
 
-`--plan` 中按 `/` 搜索，按 `i` 修改选项，按 `?` 查看[完整操作](../processor/README.md)。要在应用前查看 `olddefconfig` 会改动的值，按 `S` 打开设置并开启比对，默认关闭。草稿保存在 `$WORK/plan.draft`；应用写入新的 `plan/`。`report.tsv` 解释决定，`requested.config` 是请求，`modules-load.late` 列出计划延迟加载的模块。候选内核按 `olddefconfig` 生成的实际配置编译，结果保存在 `$WORK/candidate/.config` 和部署包中。
+`--plan` 中可单击配置行查看详情，单击当前值进行编辑；键盘用 `/` 搜索、用 `i` 编辑，按 `?` 查看[完整操作](../processor/README.md)。要在应用前查看 `olddefconfig` 会改动的值，按 `S` 打开设置并开启比对，默认关闭。草稿保存在 `$WORK/plan.draft`；应用写入新的 `plan/`。`report.tsv` 解释决定，`requested.config` 是请求，`modules-load.late` 列出计划延迟加载的模块。候选内核按 `olddefconfig` 生成的实际配置编译，结果保存在 `$WORK/candidate/.config` 和部署包中。
 
 ## 部署包和板端脚本
 

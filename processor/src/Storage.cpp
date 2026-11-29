@@ -201,13 +201,32 @@ Result<EditorSettings> readSettings(fs::path const &path) {
     if (not fs::exists(path, ec) and not ec) return EditorSettings{};
     auto text = readFile(path, 4096);
     if (not text) return std::unexpected{text.error()};
-    if (*text == "check_normalization=on\n") return EditorSettings{.checkNormalization = true};
-    if (*text == "check_normalization=off\n") return EditorSettings{};
-    return std::unexpected{path.string() + ": expected check_normalization=on or off"};
+    std::optional<bool> normalization, animations;
+    auto remaining = std::string_view{*text};
+    while (not remaining.empty()) {
+        auto const end = remaining.find('\n');
+        auto const row = remaining.substr(0, end);
+        auto const eq = row.find('=');
+        auto const name = row.substr(0, eq);
+        auto *field = name == "check_normalization" ? &normalization : name == "animations" ? &animations : nullptr;
+        if (not field or field->has_value() or eq == row.npos or end == remaining.npos)
+            return std::unexpected{path.string() + ": invalid or duplicate setting: " + std::string{name}};
+        auto const value = row.substr(eq + 1);
+        if (value != "on" and value != "off") return std::unexpected{path.string() + ": expected on or off for " + std::string{name}};
+        *field = value == "on";
+        remaining.remove_prefix(end + 1);
+    }
+    if (not normalization and not animations) return std::unexpected{path.string() + ": empty settings file"};
+    EditorSettings result;
+    result.checkNormalization = normalization.value_or(result.checkNormalization);
+    result.animations = animations.value_or(result.animations);
+    return result;
 }
 
 Result<void> saveSettings(fs::path const &path, EditorSettings const settings) {
-    return replaceEditorFile(path, settings.checkNormalization ? "check_normalization=on\n" : "check_normalization=off\n");
+    auto flag = [](bool value) { return value ? "on\n" : "off\n"; };
+    return replaceEditorFile(path, std::string{"check_normalization="} + flag(settings.checkNormalization) +
+                                   "animations=" + flag(settings.animations));
 }
 
 Result<void> checkNormalization(std::string const &request, std::span<std::string const> kbuild) {

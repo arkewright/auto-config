@@ -11,7 +11,7 @@ just check
 just replay build/replay-01
 ```
 
-第一条命令运行宿主组件测试，包括构建流程在请求值发生变化时按实际配置打包。安装了 tmux 时，还会在真实终端中检查编辑器设置的保存，以及比对失败后关闭检查并应用的流程。要用原生 Kconfig 检验依赖决策和隐藏默认值的恢复，在 `TOOLS_CMAKE_ARGS` 中加入 `-DKCFG_NATIVE_CONF=/绝对路径/scripts/kconfig/conf`，指向已构建的目标内核配置工具，再重建宿主工具。
+第一条命令运行宿主组件测试，包括构建流程在请求值发生变化时按实际配置打包。安装了 tmux 时，还会在真实终端中用鼠标和 Vim 快捷键编辑同一份草稿，并检查窄屏操作和配置比对失败后的恢复。要用原生 Kconfig 检验依赖决策和隐藏默认值的恢复，在 `TOOLS_CMAKE_ARGS` 中加入 `-DKCFG_NATIVE_CONF=/绝对路径/scripts/kconfig/conf`，指向已构建的目标内核配置工具，再重建宿主工具。
 
 第二条命令在新目录中建立适合 Ubuntu 客体的小型配置，调用公开入口构建三版内核并运行四次启动。额外软件和离线运行方法见 [QEMU 测试说明](../qemu/README.md)。
 

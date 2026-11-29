@@ -19,6 +19,7 @@ Result<void> publishNew(std::filesystem::path const &destination, Bundle const &
 
 struct EditorSettings {
     bool checkNormalization{};
+    bool animations{true};
 };
 
 Result<EditorSettings> readSettings(std::filesystem::path const &path);

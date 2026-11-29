@@ -77,7 +77,8 @@ kcfg::Result<int> run(Arguments const &args) {
         auto const preferences = Path{args.output}.concat(".settings");
         auto const saved = kcfg::readSettings(preferences);
         if (not saved) return std::unexpected{saved.error()};
-        settings.checkNormalization = args.checkNormalization or saved->checkNormalization;
+        settings = *saved;
+        settings.checkNormalization = settings.checkNormalization or args.checkNormalization;
         if (not kcfg::editConfiguration(session, settings, {.save = [&] { return kcfg::saveDraft(draft, session); },
                 .apply = apply, .saveSettings = [&](kcfg::EditorSettings next) { return kcfg::saveSettings(preferences, next); }})) {
             std::cout << "No candidate applied.\n";

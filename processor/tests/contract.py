@@ -2,11 +2,13 @@
 
 import concurrent.futures
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -56,6 +58,76 @@ def trace_for(campaign_id, hits):
     for i in range(len(ROWS), 0, -1):  # The wire format does not require row order.
         records.append(str(i) + "\t" + hits.get(i, "0\t0\t0"))
     return "\n".join([*records, f"END\t{len(ROWS)}", ""])
+
+
+class Terminal:
+    def __init__(self, case, *options):
+        directory = Path(os.environ.get("CLAUDE_TMUX_SOCKET_DIR", "/tmp/claude-tmux-sockets"))
+        directory.mkdir(exist_ok=True, parents=True)
+        tmp = tempfile.TemporaryDirectory(prefix="kcfg-plan-", dir=directory)
+        case.addCleanup(tmp.cleanup)
+        self.tmux = ["tmux", "-S", str(Path(tmp.name) / "test.sock"), "-f", "/dev/null"]
+        self.program = [PROGRAM, case.campaign, case.trace, case.output, *options]
+        case.addCleanup(self.run, "kill-server", check=False)
+
+    def run(self, *args, check=True):
+        return subprocess.run([*self.tmux, *args], check=check, timeout=5, capture_output=True, text=True)
+
+    def launch(self):
+        self.run("new-session", "-d", "-s", "review", "-x", "110", "-y", "32", *self.program)
+        self.shown("Kernel configuration editor")
+
+    def screen(self):
+        return self.run("capture-pane", "-p", "-t", "review", check=False)
+
+    def wait(self, predicate, expected="editor response"):
+        deadline = time.monotonic() + 6
+        while not (value := predicate()):
+            if time.monotonic() >= deadline:
+                screen = self.screen()
+                raise AssertionError(f"Timed out waiting for {expected}; last screen:\n{screen.stdout or screen.stderr}")
+            time.sleep(0.03)
+        return value
+
+    def shown(self, text):
+        self.wait(lambda: text in self.screen().stdout, repr(text))
+
+    def hidden(self, text):
+        self.wait(lambda: (pane := self.screen()).returncode == 0 and text not in pane.stdout, f"{text!r} to close")
+
+    def cell(self, pattern, *, below=None):
+        pattern = re.compile(pattern, re.IGNORECASE)
+
+        def locate():
+            lines = self.screen().stdout.splitlines()
+            start = max((i for i, s in enumerate(lines, 1) if below in s), default=len(lines)) if below else 0
+            for y, line in enumerate(lines[start:], start + 1):
+                if match := pattern.search(line):
+                    prefix = line[:match.start() + len(match[0]) // 2]
+                    x = sum(2 if unicodedata.east_asian_width(c) in {"W", "F"} else 1
+                            for c in prefix if not unicodedata.combining(c))
+                    return x + 1, y
+            return None
+        return self.wait(locate, f"visible control matching {pattern.pattern!r}")
+
+    def send(self, *keys):
+        self.run("send-keys", "-t", "review", *keys)
+
+    def mouse(self, code, cell, *, release=False):
+        # Feed the bytes a mouse-reporting terminal sends, not a synthetic application event.
+        x, y = cell
+        self.run("send-keys", "-t", "review", "-l", f"\x1b[<{code};{x};{y}{'m' if release else 'M'}")
+
+    def click_at(self, cell):
+        self.mouse(0, cell)
+        self.mouse(0, cell, release=True)
+
+    def click(self, label, *, below=None):
+        self.click_at(self.cell(rf"\b{re.escape(label)}\b", below=below))
+
+    def resize(self, width, height):
+        self.run("resize-window", "-t", "review", "-x", str(width), "-y", str(height))
+        self.wait(lambda: max((len(s) for s in self.screen().stdout.splitlines()), default=0) <= width)
 
 
 class Contract(unittest.TestCase):
@@ -447,14 +519,6 @@ class Contract(unittest.TestCase):
         INTERACTIVE and shutil.which("tmux"), "run with --tmux for PTY interaction"
     )
     def test_editor_in_terminal(self):
-        socket_root = Path(
-            os.environ.get("CLAUDE_TMUX_SOCKET_DIR", "/tmp/claude-tmux-sockets")
-        )
-        socket_root.mkdir(exist_ok=True, parents=True)
-        temp = tempfile.TemporaryDirectory(prefix="kcfg-plan-", dir=socket_root)
-        self.addCleanup(temp.cleanup)
-        tmux = ["tmux", "-S", str(Path(temp.name) / "test.sock"), "-f", "/dev/null"]
-
         opinions = self.force("CONFIG_IDLE=y\n")
         graph = self.with_rules("depends\tCONFIG_USED\tCONFIG_ALWAYS")
         draft = self.output.with_suffix(".draft")
@@ -469,76 +533,45 @@ class Contract(unittest.TestCase):
             '"$$config" > "$$config.tmp" && mv "$$config.tmp" "$$config"\n'
         )
 
-        def launch():
-            subprocess.run(
-                [
-                    *tmux,
-                    "new-session",
-                    "-d",
-                    "-s",
-                    "review",
-                    "-x",
-                    "110",
-                    "-y",
-                    "32",
-                    str(PROGRAM),
-                    str(self.campaign),
-                    str(self.trace),
-                    str(self.output),
-                    "--force", str(opinions), "--graph", str(graph),
-                    "--kbuild", "-C", str(kbuild),
-                ],
-                check=True,
-            )
-
-        def screen():
-            return subprocess.run(
-                [*tmux, "capture-pane", "-t", "review", "-p"],
-                check=False,
-                capture_output=True,
-                text=True,
-            )
-
-        def wait(predicate):
-            deadline = time.monotonic() + 6
-            while not predicate():
-                if time.monotonic() > deadline:
-                    self.fail(
-                        "Timed out driving FTXUI; last screen: " + screen().stdout
-                    )
-                time.sleep(0.03)
-
-        def send(*keys):
-            subprocess.run([*tmux, "send-keys", "-t", "review", *keys], check=True)
-
-        self.addCleanup(
-            lambda: subprocess.run(
-                [*tmux, "kill-server"], check=False, capture_output=True
-            )
-        )
-        def shown(text):
-            wait(lambda: text in screen().stdout)
+        terminal = Terminal(self, "--force", opinions, "--graph", graph, "--kbuild", "-C", kbuild)
+        launch, send, shown = terminal.launch, terminal.send, terminal.shown
+        wait, screen = terminal.wait, terminal.screen
 
         def row(before, current, symbol):
             wait(lambda: any(line.split()[:5] == [">", "*", before, current, symbol]
                              for line in screen().stdout.splitlines()))
 
+        def selected(symbol):
+            wait(lambda: any(line.startswith(">") and symbol in line.split() for line in screen().stdout.splitlines()))
+
         launch()
-        shown("Kernel configuration editor")
-        shown("S settings")
+        send("G")
+        selected("CONFIG_USED")
+        send("g", "g")
+        selected("CONFIG_ABSENT")
+        send("j")
+        selected("CONFIG_ALREADY")
+        send("k")
+        selected("CONFIG_ABSENT")
+        send("/al", "Enter", "n")
+        selected("CONFIG_ALWAYS")
+        send("N")
+        selected("CONFIG_ALREADY")
+        send("Escape")
+        shown("CONFIG_ABSENT")
+        terminal.cell(r"\bS\W+Settings\b")
         send("S")
         shown("Check normalization: Off")
         send("Space")
         shown("Check normalization: On")
         send("A", "i", "s", "q")  # Settings do not dispatch editor shortcuts.
-        shown("Kernel configuration editor")
+        terminal.hidden("Check normalization:")
         self.assertFalse(draft.exists())
         send("q")
         wait(lambda: screen().returncode != 0)
         self.assertFalse(self.output.exists())
 
         launch()
-        shown("Kernel configuration editor")
         send("?")
         shown("Configuration editor help")
         shown("S or :settings")
@@ -570,11 +603,10 @@ class Contract(unittest.TestCase):
         self.assertFalse(self.output.exists())
 
         launch()
-        shown("Kernel configuration editor")
         send(":settings", "Enter")
         shown("Check normalization: On")
         send("Escape")
-        shown("Kernel configuration editor")
+        terminal.hidden("Check normalization:")
         send("/unrelated", "Enter")
         row("y", "n", "CONFIG_UNRELATED")
         send("/does_not_exist", "Enter")
@@ -592,12 +624,107 @@ class Contract(unittest.TestCase):
         send("Enter")
         shown("Check normalization: Off")
         send("q")
-        shown("Kernel configuration editor")
+        terminal.hidden("Check normalization:")
         send(":wq", "Enter")
         wait(lambda: (self.output / "requested.config").exists())
         self.assertEqual(self.result("changes.tsv"), "CONFIG_LATE\ty\tm\nCONFIG_UNRELATED\ty\tn\n")
         self.assertEqual(self.result("overrides.tsv"), "CONFIG_IDLE\ty\tforced\nCONFIG_UNRELATED\tn\tmanual\n")
         self.assertIn("CONFIG_IDLE=y", self.result("requested.config").splitlines())
+        self.assertEqual(self.result("modules-load.late"), "already\nlate-io\n")
+
+    @unittest.skipUnless(
+        INTERACTIVE and shutil.which("tmux"), "run with --tmux for PTY interaction"
+    )
+    def test_mouse_in_terminal(self):
+        # Workspaces from the previous editor have only the normalization preference.
+        self.output.with_suffix(".settings").write_text("check_normalization=on\n")
+        draft = self.output.with_suffix(".draft")
+        (self.root / "Makefile").write_text('olddefconfig:\n\t@touch "$(CURDIR)/applied"\n')
+        ui = Terminal(self, "--force", self.force("CONFIG_IDLE=y\n"), "--kbuild", "-C", self.root)
+        ui.launch()
+        flags = ui.run("display-message", "-t", "review", "-p", "#{mouse_any_flag} #{mouse_sgr_flag}")
+        self.assertEqual(flags.stdout.split(), ["1", "1"], "the editor must request terminal mouse reports")
+
+        apply = ui.cell(r"\bApply\b")
+        row = ui.cell(r"\bCONFIG_IDLE\b")
+        ui.mouse(35, apply)  # Motion without a button, then a drag that ends outside Apply.
+        ui.mouse(0, apply)
+        ui.mouse(32, row)
+        ui.mouse(0, row, release=True)
+        ui.click("Settings")
+        ui.shown("Check normalization: On")
+        ui.shown("Animations: On")
+        ui.click_at(apply)  # The underlying toolbar must not receive a click through Settings.
+        ui.click("Animations")
+        ui.shown("Animations: Off")
+        ui.shown("Check normalization: On")
+        ui.click("Back")
+        ui.hidden("Check normalization:")
+        ui.send("q")
+        ui.wait(lambda: ui.screen().returncode != 0)
+        self.assertFalse(self.output.exists())
+        self.assertFalse(draft.exists())
+        self.assertFalse((self.root / "applied").exists())
+
+        ui.launch()
+        ui.send(":settings", "Enter")
+        ui.shown("Animations: Off")
+        ui.shown("Check normalization: On")
+        ui.click("Check normalization")
+        ui.shown("Check normalization: Off")
+        ui.send("Escape")
+        ui.hidden("Check normalization:")
+        ui.click("Analyze")
+        ui.shown("Analysis complete")
+
+        ui.click("CONFIG_IDLE")
+        ui.send("i", "n")
+        ui.shown("CONFIG_IDLE is locked by forced opinion at y")
+        # Clicking the current value on a different row must edit that row, not the old selection.
+        x, _ = ui.cell(r"\bCurrent\b")
+        _, y = ui.cell(r"\bCONFIG_PARTIAL\b")
+        ui.click_at((x, y))
+        ui.click("m Module", below="Edit value")
+        ui.shown("CONFIG_PARTIAL: boolean option cannot be m")
+        _, y = ui.cell(r"\bCONFIG_USED\b")
+        ui.click_at((x, y))
+        ui.click("m Module", below="Edit value")
+        ui.shown("CONFIG_USED = m")
+        ui.click("Edit")
+        ui.click("y Built-in", below="Edit value")
+        ui.shown("CONFIG_USED = y")
+        ui.send("u")
+        ui.shown("Undone")
+
+        ui.resize(52, 16)
+        ui.send("g", "g")
+        first = ui.cell(r"\bCONFIG_ABSENT\b")
+        ui.mouse(65, first)  # Wheel down/up over the option list after a resize.
+        ui.wait(lambda: "CONFIG_ABSENT" not in ui.screen().stdout)
+        ui.mouse(64, first)
+        ui.shown("CONFIG_ABSENT")
+        ui.click("Actions")
+        ui.shown("Esc Back")
+        ui.click("Find", below="Actions")
+        ui.shown("Find options")
+        ui.send("unrelated", "Enter")
+        ui.hidden("Find options")
+        ui.click("CONFIG_UNRELATED")
+        ui.send("i")
+        ui.click("n Disabled", below="Edit value")
+        ui.shown("CONFIG_UNRELATED = n")
+
+        ui.resize(110, 32)
+        ui.click("Save")
+        ui.shown("Draft saved")
+        self.assertIn("CONFIG_USED=m\n", draft.read_text())
+        self.assertIn("CONFIG_UNRELATED=n\n", draft.read_text())
+        self.assertFalse(self.output.exists())
+        ui.click("Apply")
+        ui.wait(lambda: (self.output / "requested.config").exists())
+        self.assertEqual(self.result("changes.tsv"), "CONFIG_LATE\ty\tm\nCONFIG_UNRELATED\ty\tn\nCONFIG_USED\ty\tm\n")
+        self.assertEqual(self.result("overrides.tsv"), "CONFIG_IDLE\ty\tforced\nCONFIG_UNRELATED\tn\tmanual\n"
+                         "CONFIG_USED\tm\tmanual\n")
         self.assertEqual(self.result("modules-load.late"), "already\nlate-io\n")
 
 
