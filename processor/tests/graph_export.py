@@ -185,9 +185,9 @@ def compare_arch(program, native, arch, cases):
         graph = campaign / "dependencies.tsv"
         subprocess.run(["uv", "run", "--script", EXPORTER, "--linux", root, "--config", baseline,
                         "--arch", arch, "--output", graph], check=True)
+        force = root / "opinion"
         for index, (changes, valid) in enumerate(cases):
             opinions = {"CONFIG_" + key: value for key, value in changes.items()}
-            force = root / "opinion"
             force.write_text("".join(f"{key}={val}\n" for key, val in opinions.items()))
             planned = root / f"plan-{index}"
             process = subprocess.run([program, campaign, trace, planned, "--force", force, "--batch"],
@@ -203,7 +203,31 @@ def compare_arch(program, native, arch, cases):
                 raise AssertionError(f"plan failed to honor {changes}")
             if not stable and (planned.exists() or "cannot apply" not in process.stderr):
                 raise AssertionError(f"wrong conflict diagnostic for {changes}: {process.stderr}")
-        print(f"{arch}: {len(cases)} graph decisions matched native olddefconfig")
+        # An explicit edit to a hidden default passes graph review, but native conf restores it.
+        # The optional check must normalize the current request, not the capture or a previous candidate.
+        (root / "Makefile").write_text('olddefconfig:\n'
+                                      '\t@cd "$(O)" && srctree="$(CURDIR)" "$(CONF)" --olddefconfig "$(CURDIR)/Kconfig"\n')
+        context = ["--kbuild", "-s", "-C", root, f"ARCH={arch}", f"CONF={native}"]
+        base_args = [program, campaign, trace]
+        annotated = baseline.read_bytes() + b"# Keep this board note in the request.\n"
+        baseline.write_bytes(annotated)
+        matched = root / "checked-match"
+        subprocess.run([*base_args, matched, "--batch", "--check-normalization", *context], check=True)
+        if (matched / "requested.config").read_bytes() != annotated:
+            raise AssertionError("the native preview replaced the request on a semantic match")
+        force.write_text("CONFIG_PRIVATE_DEFAULT=n\n")
+        unchecked = root / "unchecked-edit"
+        subprocess.run([*base_args, unchecked, "--batch", "--force", force, *context], check=True)
+        if values((unchecked / "requested.config").read_text())["CONFIG_PRIVATE_DEFAULT"] != "n":
+            raise AssertionError("unchecked application normalized the user's request")
+        refused = root / "checked-edit"
+        proc = subprocess.run([*base_args, refused, "--force", force, "--check-normalization", "--batch", *context],
+                              check=False, capture_output=True, text=True)
+        if not proc.returncode or refused.exists() or "CONFIG_PRIVATE_DEFAULT: n -> y" not in proc.stderr:
+            raise AssertionError(f"optional native check did not expose the hidden default: {proc.stderr}")
+        if baseline.read_bytes() != annotated:
+            raise AssertionError("the native preview modified the capture")
+        print(f"{arch}: {len(cases)} graph decisions and optional pre-apply comparison matched native olddefconfig")
 
 
 if __name__ == "__main__":

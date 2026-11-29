@@ -7,7 +7,7 @@ usage() {
         '  --init-deps                         clone missing source dependencies' \
         '  --build-tools                       build or reuse LLVM, then build the plugin and processor' \
         '  --build-kernel [profile|baseline|candidate]   configure, build and package (default: profile)' \
-        '  --plan [--batch]                    edit the plan, or analyze and apply without a terminal' \
+        '  --plan [--batch] [--check-normalization]   review or apply a plan, optionally preview Kbuild normalization' \
         'Settings: cp .env.example .env and edit .env; board instructions: docs/board.md'
 }
 fail() { printf 'kcfg: %s\n' "$*" >&2; exit 1; }
@@ -23,7 +23,16 @@ case $action in
     --help|-h) usage; exit 0 ;;
     --init-deps|--build-tools) (( $# == 1 )) || invalid ;;
     --build-kernel) (( $# <= 2 )) && [[ ${2:-profile} =~ ^(baseline|profile|candidate)$ ]] || invalid ;;
-    --plan) (( $# == 1 )) || { (( $# == 2 )) && [[ $2 == --batch ]]; } || invalid ;;
+    --plan)
+        shift
+        batch= check_normalization=
+        for option; do
+            case $option in
+                --batch) [[ -z $batch ]] || invalid; batch=1 ;;
+                --check-normalization) [[ -z $check_normalization ]] || invalid; check_normalization=1 ;;
+                *) invalid ;;
+            esac
+        done ;;
     *) invalid ;;
 esac
 cd -- "$ROOT"
@@ -80,11 +89,33 @@ build_tools() {
     cmake --build "$HOST_BUILD" --parallel "$JOBS"
 }
 
-# Builds and install targets use the same compiler, release and user-supplied flags.
+clean_kbuild_environment() {
+    unset KCONFIG_ALLCONFIG KBUILD_OUTPUT KBUILD_EXTMOD KBUILD_EXTMOD_OUTPUT MAKEFLAGS MFLAGS
+}
+
+resolve_kernel_cc() {
+    local path
+    path=$(command -v -- "$KERNEL_CC") || return
+    if [[ $path != /* ]]; then path="$ROOT/$path"; fi
+    printf '%s\n' "$path"
+}
+
+# Share native make arguments with plan previews; each caller supplies its own output and targets.
+kbuild_arguments() {
+    local -n args=$1
+    local cc=$2 version=$3 host_flags=()
+    if [[ -n $SYSROOT ]]; then
+        host_flags=("HOSTCFLAGS=--sysroot=$SYSROOT" "HOSTCXXFLAGS=--sysroot=$SYSROOT" "HOSTLDFLAGS=--sysroot=$SYSROOT")
+    fi
+    args=(-s --no-print-directory -C "$LINUX_SRC" -j"$JOBS" "ARCH=$ARCH" "LLVM=$LLVM_PREFIX/bin/"
+          "HOSTCC=$HOSTCC" "HOSTCXX=$HOSTCXX" "${host_flags[@]}" "${KBUILD_ARGS[@]}"
+          KBUILD_ABS_SRCTREE=1 "LOCALVERSION=$version" "CC=$cc")
+}
+
 kmake() {
-    make -s --no-print-directory -C "$LINUX_SRC" -j"$JOBS" "O=$obj" "ARCH=$ARCH" \
-        "LLVM=$LLVM_PREFIX/bin/" "HOSTCC=$HOSTCC" "HOSTCXX=$HOSTCXX" "${host_flags[@]}" "${KBUILD_ARGS[@]}" \
-        KBUILD_ABS_SRCTREE=1 KCONFIG_CONFIG=.config "LOCALVERSION=$localversion" "CC=$compiler" "$@"
+    local make_args=()
+    kbuild_arguments make_args "$compiler" "$localversion"
+    make "${make_args[@]}" "O=$obj" KCONFIG_CONFIG=.config "$@"
 }
 
 configure_kernel() {
@@ -107,8 +138,8 @@ capture() { "$PYTHON" -I "$ROOT/scripts/capture.py" "$@"; }
 
 build_kernel() {
     local role=$1 obj="$WORK/$1/kernel" compiler localversion="$RELEASE_SUFFIX-$1" campaign="$WORK/profile/campaign"
-    local host_flags=() id image boot_tree="arch/$ARCH/boot"
-    unset KCONFIG_ALLCONFIG KBUILD_OUTPUT KBUILD_EXTMOD KBUILD_EXTMOD_OUTPUT MAKEFLAGS MFLAGS
+    local id image boot_tree="arch/$ARCH/boot"
+    clean_kbuild_environment
     case $ARCH in
         x86|x86_64|i386) image=bzImage; boot_tree=arch/x86/boot ;;
         arm) image=zImage ;;
@@ -123,12 +154,11 @@ build_kernel() {
     if [[ $role == profile || ( $role == candidate && -s $WORK/plan/modules-load.late ) ]]; then
         [[ " ${KERNEL_TARGETS[*]} " == *' modules '* ]] || fail 'include modules in KERNEL_TARGETS for the collector or deferred modules'
     fi
-    compiler=$(command -v -- "$KERNEL_CC") || fail "Clang not found: $KERNEL_CC"
-    if [[ $compiler != /* ]]; then compiler="$ROOT/$compiler"; fi
-    KERNEL_CC=$compiler
-    if [[ -n $SYSROOT ]]; then
-        host_flags=("HOSTCFLAGS=--sysroot=$SYSROOT" "HOSTCXXFLAGS=--sysroot=$SYSROOT" "HOSTLDFLAGS=--sysroot=$SYSROOT")
+    if [[ $role == candidate ]]; then
+        capture validate-plan --linux "$LINUX_SRC" --campaign "$campaign" --plan "$WORK/plan" --arch "$ARCH"
     fi
+    compiler=$(resolve_kernel_cc) || fail "Clang not found: $KERNEL_CC"
+    KERNEL_CC=$compiler
     mkdir -p -- "$WORK/$role"
     mkdir -- "$obj" || fail "use a new WORK or move the previous $WORK/$role before rebuilding"
     configure_kernel
@@ -137,8 +167,6 @@ build_kernel() {
             --config "$obj/.config" --campaign "$campaign" --default-policy "${INVENTORY_POLICY:-auto}"
         id=$(<"$campaign/campaign.id"); localversion+="-${id:0:16}"
         compiler="$campaign/clang"
-    elif [[ $role == candidate ]]; then
-        capture candidate --linux "$LINUX_SRC" --campaign "$campaign" --plan "$WORK/plan" --config "$obj/.config" --arch "$ARCH"
     fi
     kmake "${KERNEL_TARGETS[@]}"
     if [[ $role == profile ]]; then
@@ -163,7 +191,7 @@ export_graph() {
 }
 
 process_trace() {
-    local campaign="$WORK/profile/campaign" graph=${DEPENDENCY_GRAPH:-} options=() trace
+    local campaign="$WORK/profile/campaign" graph=${DEPENDENCY_GRAPH:-} options=() make_args=() trace compiler
     if [[ -z $graph ]]; then
         graph="$campaign/dependencies.tsv"
         export_graph "$campaign" "$graph"
@@ -171,12 +199,16 @@ process_trace() {
     options+=(--graph "$graph")
     if [[ -n ${FORCE_CONFIG:-} ]]; then options+=(--force "$FORCE_CONFIG"); fi
     for trace in "${EXTRA_TRACES[@]}"; do options+=(--also "$trace"); done
-    "$HOST_BUILD/processor/kcfg-plan" "$campaign" "$TRACE" "$WORK/plan" "${options[@]}" "$@"
+    clean_kbuild_environment
+    # An unchecked plan with a supplied graph needs neither the compiler nor the Linux tree.
+    compiler=$(resolve_kernel_cc) || compiler=$KERNEL_CC
+    kbuild_arguments make_args "$compiler" "$RELEASE_SUFFIX-candidate"
+    "$HOST_BUILD/processor/kcfg-plan" "$campaign" "$TRACE" "$WORK/plan" "${options[@]}" "$@" --kbuild "${make_args[@]}"
 }
 
 case $action in
     --init-deps) init_deps ;;
     --build-tools) build_tools ;;
     --build-kernel) build_kernel "${2:-profile}" ;;
-    --plan) shift; process_trace "$@" ;;
+    --plan) process_trace "$@" ;;
 esac

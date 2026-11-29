@@ -39,7 +39,6 @@ IFS= read -r symbol < "$2" && printf ' U %s\\n' "$symbol"
 ''')
         self.nm.chmod(0o755)
         self.plan = self.root / "plan"
-        self.actual = self.root / "normalized.config"
 
     def call(self, action, *args, check=True):
         return subprocess.run([sys.executable, "-I", CAPTURE, action, "--linux", self.linux, "--campaign", self.campaign,
@@ -51,8 +50,8 @@ IFS= read -r symbol < "$2" && printf ' U %s\\n' "$symbol"
     def coverage(self):
         return self.call("coverage", "--obj", self.obj, "--nm", self.nm, "--arch", "riscv")
 
-    def candidate(self, *, arch="riscv", check=True):
-        return self.call("candidate", "--plan", self.plan, "--config", self.actual, "--arch", arch, check=check)
+    def validate_plan(self, *, arch="riscv", check=True):
+        return self.call("validate-plan", "--plan", self.plan, "--arch", arch, check=check)
 
     def compiled(self, filename, *, owner, symbol="another_probe"):
         target = self.obj / filename
@@ -193,13 +192,14 @@ IFS= read -r symbol < "$2" && printf ' U %s\\n' "$symbol"
         shutil.copyfile(self.campaign / "campaign.id", self.plan / "campaign.id")
         (self.plan / "changes.tsv").write_text("CONFIG_BAR\tm\tn\nCONFIG_FOO\ty\tm\n")
         (self.plan / "modules-load.late").write_text("foo\n")
-        self.actual.write_text(self.base.read_text().replace("CONFIG_BAR=m\n", "").replace("CONFIG_FOO=y", "CONFIG_FOO=m"))
 
-    def test_normalized_candidate_matches_reviewed_changes_and_only_those_changes(self):
+    def test_plan_validation_uses_reviewed_metadata_only(self):
         self.reviewed()
-        self.candidate()
-        self.actual.write_text(self.actual.read_text().replace('"board"', '"other"'))
-        self.assertIn("CONFIG_NAME", self.candidate(check=False).stderr)
+        self.validate_plan()
+        (self.plan / "requested.config").write_text('CONFIG_MODULES=n\nCONFIG_FOO=n\nCONFIG_NAME="other"\n')
+        self.validate_plan()
+        (self.plan / "changes.tsv").write_text("CONFIG_BAR\ty\tn\nCONFIG_FOO\ty\tm\n")
+        self.assertIn("unauthorized configuration change: CONFIG_BAR", self.validate_plan(check=False).stderr)
 
     def test_candidate_honors_archived_policies_and_only_defers_named_modules(self):
         self.reviewed()
@@ -207,39 +207,47 @@ IFS= read -r symbol < "$2" && printf ' U %s\\n' "$symbol"
         current = manifest.read_text()
         archived = current.replace("\tbar\tauto\t", "\tbar\tdrop\t").replace("\tfoo\tauto\t", "\tfoo\tdefer\t")
         manifest.write_text(archived)
-        self.candidate()
+        self.validate_plan()
         for name, rule in (("foo", "drop"), ("foo", "keep"), ("bar", "defer"), ("bar", "keep")):
             with self.subTest(name=name, rule=rule):
                 manifest.write_text(current.replace(f"\t{name}\tauto\t", f"\t{name}\t{rule}\t"))
-                self.assertIn(f"unauthorized configuration change: CONFIG_{name.upper()}", self.candidate(check=False).stderr)
+                self.assertIn(f"unauthorized configuration change: CONFIG_{name.upper()}", self.validate_plan(check=False).stderr)
         manifest.write_text(current.replace("\tfoo\tauto\t", "\t-\tauto\t"))
-        self.assertIn("unauthorized configuration change: CONFIG_FOO", self.candidate(check=False).stderr)
+        self.assertIn("unauthorized configuration change: CONFIG_FOO", self.validate_plan(check=False).stderr)
 
     def test_candidate_preserves_capture_attribution_and_board_policy(self):
         self.reviewed()
-        self.assertIn("target architecture", self.candidate(arch="arm64", check=False).stderr)
+        self.assertIn("target architecture", self.validate_plan(arch="arm64", check=False).stderr)
         (self.plan / "campaign.id").write_text("0" * 64 + "\n")
-        self.assertIn("different capture", self.candidate(check=False).stderr)
+        self.assertIn("different capture", self.validate_plan(check=False).stderr)
         shutil.copyfile(self.campaign / "campaign.id", self.plan / "campaign.id")
         (self.campaign / "coverage.tsv").write_text("1\t1\n")
-        self.assertIn("unauthorized configuration change: CONFIG_FOO", self.candidate(check=False).stderr)
+        self.assertIn("unauthorized configuration change: CONFIG_FOO", self.validate_plan(check=False).stderr)
         (self.plan / "changes.tsv").write_text("CONFIG_BAR\tm\tn\nCONFIG_NAME\ty\tn\n")
-        self.assertIn("unauthorized configuration change: CONFIG_NAME", self.candidate(check=False).stderr)
+        self.assertIn("unauthorized configuration change: CONFIG_NAME", self.validate_plan(check=False).stderr)
 
-    def test_manual_and_forced_edits_can_override_policy_but_not_normalization(self):
+    def test_manual_and_forced_edits_can_override_policy(self):
         self.reviewed()
-        (self.plan / "changes.tsv").write_text("CONFIG_BAR\tm\ty\nCONFIG_FOO\ty\tm\nCONFIG_EXTRA\tn\ty\n")
+        changes = self.plan / "changes.tsv"
+        changes.write_text("CONFIG_BAR\tm\ty\nCONFIG_FOO\ty\tm\nCONFIG_EXTRA\tn\ty\n")
         (self.plan / "overrides.tsv").write_text("CONFIG_BAR\ty\tmanual\nCONFIG_FOO\tm\tforced\n"
                                                 "CONFIG_MODULES\ty\tforced\nCONFIG_EXTRA\ty\tmanual\n")
-        actual = self.base.read_text().replace("CONFIG_FOO=y", "CONFIG_FOO=m").replace("CONFIG_BAR=m", "CONFIG_BAR=y")
-        self.actual.write_text(actual + "CONFIG_EXTRA=y\n")
-        self.assertIn("invalid deferred-module list", self.candidate(check=False).stderr)
+        self.assertIn("invalid deferred-module list", self.validate_plan(check=False).stderr)
         (self.plan / "modules-load.late").write_text("")
-        self.candidate()
-        self.actual.write_text(actual)
-        self.assertIn("CONFIG_EXTRA: y -> n", self.candidate(check=False).stderr)
-        self.actual.write_text((actual + "CONFIG_EXTRA=y\n").replace("CONFIG_MODULES=y\n", ""))
-        self.assertIn("CONFIG_MODULES: y -> n", self.candidate(check=False).stderr)
+        self.validate_plan()
+        changes.write_text("CONFIG_BAR\tm\ty\nCONFIG_FOO\ty\tm\n")
+        self.assertIn("explicit setting missing from reviewed changes: CONFIG_EXTRA=y", self.validate_plan(check=False).stderr)
+
+    def test_automatic_deferral_requires_module_support_in_reviewed_plan(self):
+        self.reviewed()
+        changes = self.plan / "changes.tsv"
+        (self.plan / "overrides.tsv").write_text("CONFIG_MODULES\tn\tforced\n")
+        changes.write_text(changes.read_text() + "CONFIG_MODULES\ty\tn\n")
+        self.assertIn("unauthorized configuration change: CONFIG_FOO", self.validate_plan(check=False).stderr)
+        changes.write_text("CONFIG_BAR\tm\tn\nCONFIG_MODULES\ty\tn\n")
+        self.assertIn("invalid deferred-module list", self.validate_plan(check=False).stderr)
+        (self.plan / "modules-load.late").write_text("")
+        self.validate_plan()
 
     def test_candidate_requires_consistent_tristate_overrides_and_unique_deltas(self):
         self.reviewed()
@@ -253,19 +261,19 @@ IFS= read -r symbol < "$2" && printf ' U %s\\n' "$symbol"
                            ("CONFIG_EXTRA\ty\tforced", "explicit setting missing")):
             with self.subTest(row=row):
                 overrides.write_text(row + "\n")
-                self.assertIn(error, self.candidate(check=False).stderr)
+                self.assertIn(error, self.validate_plan(check=False).stderr)
         overrides.write_text("CONFIG_EXTRA\tn\tforced\n")
-        self.candidate()
+        self.validate_plan()
         delta = self.plan / "changes.tsv"
         delta.write_text(delta.read_text() + "CONFIG_BAR\tm\tn\n")
-        self.assertIn("unauthorized configuration change: CONFIG_BAR", self.candidate(check=False).stderr)
+        self.assertIn("unauthorized configuration change: CONFIG_BAR", self.validate_plan(check=False).stderr)
 
     def test_candidate_requires_the_reviewed_deferred_modules(self):
         self.reviewed()
         for late in ("", "other\n", "foo\nfoo\n", "foo\nother\n"):
             with self.subTest(late=late):
                 (self.plan / "modules-load.late").write_text(late)
-                self.assertIn("invalid deferred-module list", self.candidate(check=False).stderr)
+                self.assertIn("invalid deferred-module list", self.validate_plan(check=False).stderr)
 
 
 if __name__ == "__main__":

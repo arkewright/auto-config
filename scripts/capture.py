@@ -312,7 +312,7 @@ def explicit_settings(plan, baseline):
     return values
 
 
-def candidate(args):
+def validate_plan(args):
     campaign, plan = args.campaign, args.plan
     if read_campaign_id(campaign) != read_campaign_id(plan):
         raise ValueError("proposal is for a different capture campaign")
@@ -326,11 +326,11 @@ def candidate(args):
         if sites.get(i, 0) <= 0 or u.symbol == "CONFIG_MODULES":
             allowed[u.symbol] = "keep"
 
-    actual = config_values(args.config)
-    removable = {symbol for symbol, policy in allowed.items() if policy in {"auto", "drop"}}
-    deferrable = {u.symbol: u.module for u in units if allowed[u.symbol] in {"auto", "defer"} and u.module != "-"
-                  and actual.get("CONFIG_MODULES") == "y"}
     overrides = explicit_settings(plan, baseline)
+    modules_enabled = overrides.get("CONFIG_MODULES", baseline.get("CONFIG_MODULES")) == "y"
+    removable = {symbol for symbol, policy in allowed.items() if policy in {"auto", "drop"}}
+    deferrable = {u.symbol: u.module for u in units if modules_enabled and u.module != "-"
+                  and allowed[u.symbol] in {"auto", "defer"}}
     changes = {}
     for row in (plan / "changes.tsv").read_text().splitlines():
         match = re.fullmatch(rf"({SYMBOL})\t([nmy])\t([nmy])", row)
@@ -345,16 +345,12 @@ def candidate(args):
         if key in changes or old == new or baseline.get(key, "n") != old or not authorized:
             raise ValueError(f"unauthorized configuration change: {row}")
         changes[key] = new
-    expected = baseline | changes
+    planned = baseline | changes
     for key, value in overrides.items():
-        if expected.get(key, "n") != value:
+        if planned.get(key, "n") != value:
             raise ValueError(f"explicit setting missing from reviewed changes: {key}={value}")
-    for key in sorted(expected.keys() | actual.keys()):
-        want, got = expected.get(key, "n"), actual.get(key, "n")
-        if want != got:
-            raise ValueError(f"normalized configuration differs from reviewed changes: {key}: {want} -> {got}")
     eligible = {module: symbol for symbol, module in deferrable.items()
-                if symbol not in overrides and actual.get(symbol) == "m"}
+                if symbol not in overrides and planned.get(symbol) == "m"}
     converted = {module for module, symbol in eligible.items() if baseline.get(symbol) == "y"}
     late = (plan / "modules-load.late").read_text().splitlines()
     if len(late) != len(set(late)) or not converted <= set(late) <= eligible.keys():
@@ -376,12 +372,11 @@ def main():
     finish.add_argument("--obj", required=True, type=Path)
     finish.add_argument("--nm", required=True)
     finish.add_argument("--arch", required=True)
-    review = sub.add_parser("candidate", parents=[common])
-    review.add_argument("--config", required=True, type=Path)
+    review = sub.add_parser("validate-plan", parents=[common])
     review.add_argument("--plan", required=True, type=Path)
     review.add_argument("--arch", required=True)
     args = parser.parse_args()
-    {"prepare": prepare, "coverage": coverage, "candidate": candidate}[args.action](args)
+    {"prepare": prepare, "coverage": coverage, "validate-plan": validate_plan}[args.action](args)
 
 
 if __name__ == "__main__":

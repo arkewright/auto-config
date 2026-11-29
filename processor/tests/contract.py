@@ -9,6 +9,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 PROGRAM = Path(sys.argv.pop(1)).resolve()
 INTERACTIVE = "--tmux" in sys.argv
@@ -414,10 +415,33 @@ class Contract(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("# CONFIG_IDLE is not set", (other / "requested.config").read_text().splitlines())
 
-    def test_batch_ignores_interactive_draft(self):
+    def test_batch_ignores_interactive_settings_and_draft(self):
         self.output.with_suffix(".draft").write_text("unrelated draft")
-        self.ok()
+        self.output.with_suffix(".settings").write_text("check_normalization=on\n")
+        self.ok("--kbuild", "-C", self.root / "no kernel sources")
         self.assertIn("CONFIG_IDLE\ty\tn\n", self.result("changes.tsv"))
+
+    def test_opt_in_needs_native_context_after_graph_review(self):
+        self.refused("--check-normalization", diagnostic="olddefconfig: no Kbuild context")
+        graph = self.with_rules("depends\tCONFIG_USED\tCONFIG_IDLE")
+        self.refused("--check-normalization", "--graph", graph, "--force", self.force("CONFIG_USED=y\nCONFIG_IDLE=n\n"),
+                     diagnostic="cannot apply")
+
+    def test_native_failure_discards_scratch_and_leaves_inputs_untouched(self):
+        scratch = self.root / "temporary builds"
+        scratch.mkdir()
+        kbuild = self.root / "kernel tree"
+        kbuild.mkdir()
+        (kbuild / "Makefile").write_text('olddefconfig:\n\t@printf "incomplete\\n" > "$(O)/$(KCONFIG_CONFIG)"\n'
+                                         '\t@printf "configuration tool failed\\n" >&2; exit 1\n')
+        original = kbuild / ".config"
+        original.write_text("board configuration\n")
+        with mock.patch.dict(os.environ, TMPDIR=str(scratch)):
+            self.refused("--check-normalization", "--kbuild", "-C", kbuild, f"O={kbuild}",
+                         f"KCONFIG_CONFIG={original}", diagnostic="configuration tool failed")
+        self.assertEqual(list(scratch.iterdir()), [])
+        self.assertEqual(original.read_text(), "board configuration\n")
+        self.assertEqual((self.campaign / "baseline.config").read_text(), BASELINE)
 
     @unittest.skipUnless(
         INTERACTIVE and shutil.which("tmux"), "run with --tmux for PTY interaction"
@@ -433,6 +457,17 @@ class Contract(unittest.TestCase):
 
         opinions = self.force("CONFIG_IDLE=y\n")
         graph = self.with_rules("depends\tCONFIG_USED\tCONFIG_ALWAYS")
+        draft = self.output.with_suffix(".draft")
+        kbuild = self.root / "kbuild"
+        kbuild.mkdir()
+        (kbuild / "Makefile").write_text(
+            ".PHONY: olddefconfig\n"
+            "olddefconfig:\n"
+            '\t@test "$(KCONFIG_CONFIG)" = .config\n'
+            '\t@config="$(O)/$(KCONFIG_CONFIG)"; '
+            'awk \'/^# CONFIG_UNRELATED is not set$$/ { $$0 = "CONFIG_UNRELATED=y" } { print }\' '
+            '"$$config" > "$$config.tmp" && mv "$$config.tmp" "$$config"\n'
+        )
 
         def launch():
             subprocess.run(
@@ -451,6 +486,7 @@ class Contract(unittest.TestCase):
                     str(self.trace),
                     str(self.output),
                     "--force", str(opinions), "--graph", str(graph),
+                    "--kbuild", "-C", str(kbuild),
                 ],
                 check=True,
             )
@@ -489,6 +525,14 @@ class Contract(unittest.TestCase):
 
         launch()
         shown("Kernel configuration editor")
+        shown("S settings")
+        send("S")
+        shown("Check normalization: Off")
+        send("Space")
+        shown("Check normalization: On")
+        send("A", "i", "s", "q")  # Settings do not dispatch editor shortcuts.
+        shown("Kernel configuration editor")
+        self.assertFalse(draft.exists())
         send("q")
         wait(lambda: screen().returncode != 0)
         self.assertFalse(self.output.exists())
@@ -497,6 +541,7 @@ class Contract(unittest.TestCase):
         shown("Kernel configuration editor")
         send("?")
         shown("Configuration editor help")
+        shown("S or :settings")
         send("?", "/idle", "Enter", "i", "n")
         shown("CONFIG_IDLE is locked by forced opinion at y")
         send("a")
@@ -506,7 +551,7 @@ class Contract(unittest.TestCase):
         send("s")
         shown("Draft saved")
         self.assertFalse(self.output.exists())
-        self.assertIn("CONFIG_UNRELATED=n\n", self.output.with_suffix(".draft").read_text())
+        self.assertIn("CONFIG_UNRELATED=n\n", draft.read_text())
         send("r")
         shown("Manual choice released")
         send("u")
@@ -526,13 +571,29 @@ class Contract(unittest.TestCase):
 
         launch()
         shown("Kernel configuration editor")
+        send(":settings", "Enter")
+        shown("Check normalization: On")
+        send("Escape")
+        shown("Kernel configuration editor")
         send("/unrelated", "Enter")
         row("y", "n", "CONFIG_UNRELATED")
         send("/does_not_exist", "Enter")
         shown("No matching options")
         send("Escape")
         wait(lambda: "No matching options" not in screen().stdout)
+        saved_draft = draft.read_bytes()
         send("d", "g", "g", "j", "G", "k", ":wq", "Enter")
+        wait(lambda: "CONFIG_UNRELATED" in screen().stdout.partition("olddefconfig:")[2])
+        self.assertFalse(self.output.exists())
+        self.assertEqual(draft.read_bytes(), saved_draft)
+
+        send("S")
+        shown("Check normalization: On")
+        send("Enter")
+        shown("Check normalization: Off")
+        send("q")
+        shown("Kernel configuration editor")
+        send(":wq", "Enter")
         wait(lambda: (self.output / "requested.config").exists())
         self.assertEqual(self.result("changes.tsv"), "CONFIG_LATE\ty\tm\nCONFIG_UNRELATED\ty\tn\n")
         self.assertEqual(self.result("overrides.tsv"), "CONFIG_IDLE\ty\tforced\nCONFIG_UNRELATED\tn\tmanual\n")

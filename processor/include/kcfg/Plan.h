@@ -69,6 +69,7 @@ struct Bundle {
     std::string overrides;
 };
 
+Result<void> compareConfigValues(std::string_view requested, std::string_view effective);
 Result<Opinions> parseOpinions(std::string_view text);
 Result<Campaign> parseCampaign(CampaignText const &inputs);
 Result<std::vector<Hits>> parseTrace(std::string_view trace, Campaign const &campaign);

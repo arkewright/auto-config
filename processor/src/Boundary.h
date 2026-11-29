@@ -17,11 +17,20 @@ Result<void> loadDraft(std::filesystem::path const &path, Session &session);
 Result<void> saveDraft(std::filesystem::path const &path, Session &session);
 Result<void> publishNew(std::filesystem::path const &destination, Bundle const &bundle);
 
+struct EditorSettings {
+    bool checkNormalization{};
+};
+
+Result<EditorSettings> readSettings(std::filesystem::path const &path);
+Result<void> saveSettings(std::filesystem::path const &path, EditorSettings settings);
+Result<void> checkNormalization(std::string const &request, std::span<std::string const> kbuild);
+
 struct EditorFiles {
     std::function<Result<void>()> save;
     std::function<Result<void>()> apply;
+    std::function<Result<void>(EditorSettings)> saveSettings;
 };
 
-bool editConfiguration(Session &session, EditorFiles const &files);
+bool editConfiguration(Session &session, EditorSettings &settings, EditorFiles const &files);
 
 } // namespace kcfg

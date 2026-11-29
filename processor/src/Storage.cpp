@@ -2,7 +2,9 @@
 
 #include <fcntl.h>
 #include <linux/fs.h>
+#include <spawn.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <array>
@@ -76,8 +78,8 @@ struct StagingDirectory {
         return {};
     }
 
-    Result<void> publishDraft(fs::path const &destination) const {
-        if (::rename((path / "draft").c_str(), destination.c_str()) != 0)
+    Result<void> publishFile(fs::path const &file, fs::path const &destination) const {
+        if (::rename((path / file).c_str(), destination.c_str()) != 0)
             return std::unexpected{failure(destination, errno)};
         return {};
     }
@@ -92,6 +94,49 @@ struct StagingDirectory {
 private:
     fs::path path;
 };
+
+Result<void> runOlddefconfig(fs::path const &objectDir, std::span<std::string const> kbuild) {
+    std::vector<std::string> args{"make"};
+    args.insert(args.end(), kbuild.begin(), kbuild.end());
+    args.insert(args.end(), {"O=" + objectDir.string(), "KCONFIG_CONFIG=.config", "olddefconfig"});
+    std::vector<char *> argv;
+    for (auto &arg : args) argv.push_back(arg.data());
+    argv.push_back(nullptr);
+
+    // Keep Kbuild output out of the editor terminal; surface its diagnostic on failure.
+    auto const log = objectDir / "olddefconfig.log";
+    posix_spawn_file_actions_t io;
+    int rc = ::posix_spawn_file_actions_init(&io);
+    if (rc) return std::unexpected{failure("make", rc)};
+    rc = ::posix_spawn_file_actions_addopen(&io, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+    if (not rc) rc = ::posix_spawn_file_actions_addopen(&io, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+    if (not rc) rc = ::posix_spawn_file_actions_addopen(&io, STDERR_FILENO, log.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    pid_t pid{};
+    if (not rc) rc = ::posix_spawnp(&pid, argv.front(), &io, nullptr, argv.data(), environ);
+    ::posix_spawn_file_actions_destroy(&io);
+    if (rc) return std::unexpected{failure("make", rc)};
+
+    int status{};
+    while (::waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) return std::unexpected{failure("make", errno)};
+    }
+    if (WIFEXITED(status) and WEXITSTATUS(status) == 0) return {};
+    auto message = WIFEXITED(status) ? "make exited with " + std::to_string(WEXITSTATUS(status)) :
+                                      "make terminated by signal " + std::to_string(WTERMSIG(status));
+    std::ifstream output{log};
+    for (std::string line; std::getline(output, line);) {
+        if (not line.empty()) { message += ": " + line; break; }
+    }
+    return std::unexpected{std::move(message)};
+}
+
+Result<void> replaceEditorFile(fs::path const &path, std::string const &data) {
+    auto pattern = (path.parent_path() / ".kcfg-editor-XXXXXX").string();
+    if (not ::mkdtemp(pattern.data())) return std::unexpected{failure(path.parent_path(), errno)};
+    auto stage = StagingDirectory{pattern};
+    if (auto ok = stage.write("new", data); not ok) return ok;
+    return stage.publishFile("new", path);
+}
 
 } // namespace
 
@@ -146,12 +191,42 @@ Result<void> loadDraft(fs::path const &path, Session &session) {
 }
 
 Result<void> saveDraft(fs::path const &path, Session &session) {
-    auto pattern = (path.parent_path() / ".kcfg-draft-XXXXXX").string();
-    if (not ::mkdtemp(pattern.data())) return std::unexpected{failure(path.parent_path(), errno)};
-    auto stage = StagingDirectory{pattern};
-    if (auto ok = stage.write("draft", session.draftText()); not ok) return ok;
-    if (auto ok = stage.publishDraft(path); not ok) return ok;
+    if (auto ok = replaceEditorFile(path, session.draftText()); not ok) return ok;
     session.markSaved();
+    return {};
+}
+
+Result<EditorSettings> readSettings(fs::path const &path) {
+    std::error_code ec;
+    if (not fs::exists(path, ec) and not ec) return EditorSettings{};
+    auto text = readFile(path, 4096);
+    if (not text) return std::unexpected{text.error()};
+    if (*text == "check_normalization=on\n") return EditorSettings{.checkNormalization = true};
+    if (*text == "check_normalization=off\n") return EditorSettings{};
+    return std::unexpected{path.string() + ": expected check_normalization=on or off"};
+}
+
+Result<void> saveSettings(fs::path const &path, EditorSettings const settings) {
+    return replaceEditorFile(path, settings.checkNormalization ? "check_normalization=on\n" : "check_normalization=off\n");
+}
+
+Result<void> checkNormalization(std::string const &request, std::span<std::string const> kbuild) {
+    auto error = [](std::string const &why) { return std::unexpected{"olddefconfig: " + why}; };
+    if (kbuild.empty()) return error("no Kbuild context; use ./kcfg --plan or supply --kbuild -C /path/to/linux");
+    std::error_code ec;
+    auto temp = fs::temp_directory_path(ec);
+    if (ec) return error(ec.message());
+    temp = fs::absolute(temp, ec);
+    if (ec) return error(ec.message());
+    auto pattern = (temp / "kcfg-olddefconfig-XXXXXX").string();
+    if (not ::mkdtemp(pattern.data())) return error(failure(temp, errno));
+    auto const objectDir = fs::path{pattern};
+    auto workspace = StagingDirectory{objectDir};
+    if (auto ok = workspace.write(".config", request); not ok) return error(ok.error());
+    if (auto ok = runOlddefconfig(objectDir, kbuild); not ok) return error(ok.error());
+    auto const effective = readFile(objectDir / ".config", 32 * kMiB);
+    if (not effective) return error(effective.error());
+    if (auto ok = compareConfigValues(request, *effective); not ok) return error(ok.error());
     return {};
 }
 

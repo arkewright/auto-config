@@ -18,6 +18,20 @@ T checked(Result<T> result) {
     return *std::move(result);
 }
 
+void compareNormalizedValues() {
+    checked(compareConfigValues("CONFIG_NAME=\"board = one\"\nCONFIG_MOD=m\nCONFIG_OFF=n\n",
+                                "# generated\n# CONFIG_OTHER is not set\nCONFIG_MOD=m\nCONFIG_NAME=\"board = one\""));
+    checked(compareConfigValues("# CONFIG_OFF is not set\n", "# no configured symbols\n"));
+    for (auto const &[before, after, reason] : std::array{
+             std::array{"CONFIG_EDIT=m\n", "CONFIG_EDIT=y\n", "CONFIG_EDIT: m -> y"},
+             std::array{"CONFIG_TEXT=\"n\"\n", "# comment\n", "CONFIG_TEXT: \"n\" -> n"},
+             std::array{"CONFIG_BASE=y\n", "CONFIG_BASE=y\nCONFIG_NEW=123\n", "CONFIG_NEW: n -> 123"},
+             std::array{"CONFIG_A=m\nCONFIG_B=14\n", "CONFIG_A=y\nCONFIG_B=15\n", "CONFIG_A: m -> y (+1 more)"}}) {
+        auto result = compareConfigValues(before, after);
+        require(not result and result.error() == reason, "normalization compares effective switch and scalar values");
+    }
+}
+
 void exercise() {
     auto const id = std::string(64, '1') + '\n';
     auto const campaign = checked(parseCampaign({.id = id,
@@ -60,7 +74,7 @@ void exercise() {
 } // namespace
 
 int main() {
-    try { exercise(); }
+    try { compareNormalizedValues(); exercise(); }
     catch (std::exception const &error) { std::cerr << error.what() << '\n'; return 1; }
     return 0;
 }

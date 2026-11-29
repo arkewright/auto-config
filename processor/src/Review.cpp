@@ -13,7 +13,7 @@ namespace kcfg {
 namespace {
 using namespace ftxui;
 
-enum class Mode { normal, search, command, edit, help, discard };
+enum class Mode { normal, search, command, edit, help, settings, discard };
 
 constexpr std::array helpLines{
     "Browse",
@@ -30,7 +30,8 @@ constexpr std::array helpLines{
     "  r                  Release a manual choice back to analysis",
     "  * marks a change; LOCK marks an immutable final opinion.",
     "  a / u              Run automatic analysis / undo the last action",
-    "Save and leave",
+    "Settings, save and leave",
+    "  S or :settings     Open workspace settings",
     "  s or :w            Save the draft and keep editing",
     "  A or :wq           Apply the current config and exit on success",
     "  q or :q            Quit without applying; confirm unsaved edits",
@@ -74,13 +75,14 @@ std::string evidenceText(Row const &row) {
 
 class Editor final : public ComponentBase {
 public:
-    Editor(Session &session_, EditorFiles const &files_, ScreenInteractive &screen_)
-        : session{session_}, files{files_}, screen{screen_} { refresh(); }
+    Editor(Session &session_, EditorSettings &settings_, EditorFiles const &files_, ScreenInteractive &screen_)
+        : session{session_}, settings{settings_}, files{files_}, screen{screen_} { refresh(); }
 
     bool applied() const { return published; }
 
 private:
     Session &session;
+    EditorSettings &settings;
     EditorFiles const &files;
     ScreenInteractive &screen;
     Mode mode{Mode::normal};
@@ -126,6 +128,12 @@ private:
     void apply() {
         if (outcome(files.apply(), "Applied")) { published = true; screen.Exit(); }
     }
+    void openSettings() { mode = Mode::settings; tell(""); }
+    void toggleNormalization() {
+        auto next = settings;
+        next.checkNormalization = not settings.checkNormalization;
+        if (outcome(files.saveSettings(next), "Workspace settings saved")) settings = next;
+    }
     void quit() {
         if (session.dirty()) mode = Mode::discard;
         else screen.Exit();
@@ -165,18 +173,36 @@ private:
         return vbox(std::move(body));
     }
 
+    Element statusMessage(bool const wrap) const {
+        auto const content = message.empty() ? "NORMAL" : (error ? "! " : "") + message;
+        auto result = wrap ? paragraph(content) : text(content);
+        return error ? std::move(result) | color(Color::RedLight) : result;
+    }
+
+    Element settingsMenu() const {
+        Elements body{text("Workspace settings") | bold, separator(),
+            text(settings.checkNormalization ? "Check normalization: On" : "Check normalization: Off") | bold,
+            paragraph("When on, Apply runs olddefconfig on a temporary copy and compares the result. "
+                      "A mismatch blocks plan publication."),
+            paragraph("Changes save immediately for this workspace, separately from the draft."),
+            filler()};
+        if (not message.empty()) body.push_back(statusMessage(true));
+        body.push_back(text("Space/Enter toggle   Esc/q back"));
+        return vbox(std::move(body));
+    }
+
     Element status() const {
         if (mode == Mode::search) return text("/" + filter + "_") | bold;
         if (mode == Mode::command) return text(":" + command + "_") | bold;
         if (mode == Mode::edit) return text("EDIT   y built-in   m module   n disabled   Esc cancel") | bold;
         if (mode == Mode::discard) return text("Discard unsaved edits?  y quit   n or Esc stay") | bold;
         if (awaitingG) return text("g   Press g again for the first option");
-        auto result = text(message.empty() ? "NORMAL" : (error ? "! " : "") + message);
-        return error ? std::move(result) | color(Color::RedLight) : result;
+        return statusMessage(false);
     }
 
     Element OnRender() override {
         if (mode == Mode::help) return help();
+        if (mode == Mode::settings) return settingsMenu();
         auto const narrow = Terminal::Size().dimx < 72;
         int const width = narrow ? 9 : 12;
         Elements body{hbox({text("Kernel configuration editor") | bold, filler(),
@@ -212,8 +238,8 @@ private:
             if (not conflicts.empty()) body.push_back(text("Conflict (c to visit): " + conflicts.front().message) | bold);
         }
         body.push_back(status());
-        body.push_back(text(narrow ? "? help  / find  i edit  a analyze  u undo  s save  A apply" :
-            "? help   j/k move   / search   i edit   a analyze   u undo   s draft   A apply   q quit"));
+        body.push_back(text(narrow ? "? help  S settings  s save  A apply  / find  i edit  a analyze  u undo" :
+            "? help  S settings  s save  A apply  / search  i edit  a analyze  u undo  j/k move  q quit"));
         return vbox(std::move(body));
     }
 
@@ -226,6 +252,7 @@ private:
         else if (command == "analyze") analyze();
         else if (command == "undo") undo();
         else if (command == "help") { mode = Mode::help; helpOffset = 0; }
+        else if (command == "settings") openSettings();
         else tell("Unknown command: " + command, true);
     }
 
@@ -265,6 +292,11 @@ private:
         if (event == Event::CtrlC) { quit(); return true; }
         if (mode == Mode::search or mode == Mode::command) return input(event);
         if (mode == Mode::edit) { editValue(event); return true; }
+        if (mode == Mode::settings) {
+            if (event == Event::Escape or event == Event::q) mode = Mode::normal;
+            else if (event == Event::Character(' ') or event == Event::Return) toggleNormalization();
+            return true;
+        }
         if (mode == Mode::discard) {
             if (event == Event::y) screen.Exit();
             else if (event == Event::n or event == Event::Escape) mode = Mode::normal;
@@ -293,6 +325,7 @@ private:
         else if (event == Event::a) analyze();
         else if (event == Event::u) undo();
         else if (event == Event::s) save();
+        else if (event == Event::S) openSettings();
         else if (event == Event::A) apply();
         else if (event == Event::q) quit();
         else if (event == Event::c) jumpConflict();
@@ -321,11 +354,11 @@ private:
 
 } // namespace
 
-bool editConfiguration(Session &session, EditorFiles const &files) {
+bool editConfiguration(Session &session, EditorSettings &settings, EditorFiles const &files) {
     auto screen = ftxui::ScreenInteractive::Fullscreen();
     screen.TrackMouse(false);
     screen.ForceHandleCtrlC(false);
-    auto editor = std::make_shared<Editor>(session, files, screen);
+    auto editor = std::make_shared<Editor>(session, settings, files, screen);
     screen.Loop(editor);
     return editor->applied();
 }

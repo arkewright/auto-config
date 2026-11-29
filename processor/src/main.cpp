@@ -9,8 +9,11 @@ namespace {
 using Path = std::filesystem::path;
 constexpr std::string_view kUsage{
     "kcfg-plan CAMPAIGN_DIR TRACE OUTPUT_NEW_DIR [--also TRACE]... [--graph FILE] [--force FILE] [--batch]\n"
-    "Default: open the editor; --batch runs analysis and applies it without reading a draft.\n"
-    "The graph defaults to CAMPAIGN_DIR/dependencies.tsv. Drafts are saved beside OUTPUT_NEW_DIR with suffix .draft."};
+    "          [--check-normalization] [--kbuild MAKE_ARG...]\n"
+    "Default: open the editor; --batch analyzes and applies without using editor settings or drafts.\n"
+    "--check-normalization compares a temporary olddefconfig before Apply (default: off).\n"
+    "--kbuild supplies make arguments for that check, e.g. --kbuild -C /src/linux ARCH=riscv LLVM=1.\n"
+    "The graph defaults to CAMPAIGN_DIR/dependencies.tsv. Editor files use OUTPUT_NEW_DIR.draft and .settings."};
 
 struct Arguments {
     Path campaign;
@@ -18,15 +21,21 @@ struct Arguments {
     std::vector<Path> traces;
     std::optional<Path> graph;
     std::optional<Path> force;
-    bool batch{};
+    bool batch{}, checkNormalization{};
+    std::vector<std::string> kbuild;
 };
 
 kcfg::Result<Arguments> arguments(std::span<char const *const> const args) {
     if (args.size() < 4) return std::unexpected{std::string{kUsage}};
-    auto parsed = Arguments{.campaign = args[1], .output = args[3], .traces = {args[2]}, .graph = {}, .force = {}};
+    auto parsed = Arguments{.campaign = args[1], .output = args[3], .traces = {args[2]}, .graph = {}, .force = {}, .kbuild = {}};
     for (std::size_t i{4}; i < args.size(); ++i) {
         auto const flag = std::string_view{args[i]};
         if (flag == "--batch" and not parsed.batch) parsed.batch = true;
+        else if (flag == "--check-normalization" and not parsed.checkNormalization) parsed.checkNormalization = true;
+        else if (flag == "--kbuild" and i + 1 < args.size()) {
+            for (auto const arg : args.subspan(i + 1)) parsed.kbuild.emplace_back(arg);
+            break;
+        }
         else if (i + 1 < args.size() and flag == "--also") parsed.traces.emplace_back(args[++i]);
         else if (i + 1 < args.size() and flag == "--force" and not parsed.force) parsed.force = args[++i];
         else if (i + 1 < args.size() and flag == "--graph" and not parsed.graph) parsed.graph = args[++i];
@@ -50,9 +59,13 @@ kcfg::Result<int> run(Arguments const &args) {
     auto opened = kcfg::openSession(*campaign, *runs, **graph, std::move(*opinions));
     if (not opened) return std::unexpected{opened.error()};
     auto &session = **opened;
+    kcfg::EditorSettings settings{.checkNormalization = args.checkNormalization};
     auto apply = [&]() -> kcfg::Result<void> {
         auto const bundle = session.application();
         if (not bundle) return std::unexpected{bundle.error()};
+        if (settings.checkNormalization) {
+            if (auto checked = kcfg::checkNormalization(bundle->config, args.kbuild); not checked) return checked;
+        }
         return kcfg::publishNew(args.output, *bundle);
     };
     if (args.batch) {
@@ -61,7 +74,12 @@ kcfg::Result<int> run(Arguments const &args) {
     } else {
         auto const draft = Path{args.output}.concat(".draft");
         if (auto ok = kcfg::loadDraft(draft, session); not ok) return std::unexpected{ok.error()};
-        if (not kcfg::editConfiguration(session, {.save = [&] { return kcfg::saveDraft(draft, session); }, .apply = apply})) {
+        auto const preferences = Path{args.output}.concat(".settings");
+        auto const saved = kcfg::readSettings(preferences);
+        if (not saved) return std::unexpected{saved.error()};
+        settings.checkNormalization = args.checkNormalization or saved->checkNormalization;
+        if (not kcfg::editConfiguration(session, settings, {.save = [&] { return kcfg::saveDraft(draft, session); },
+                .apply = apply, .saveSettings = [&](kcfg::EditorSettings next) { return kcfg::saveSettings(preferences, next); }})) {
             std::cout << "No candidate applied.\n";
             return 2;
         }

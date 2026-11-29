@@ -218,13 +218,25 @@ p.write_text('\\n'.join(lines) + '\\n')
 
     def test_editor_and_batch_use_supplied_graph_without_exporting(self):
         self.executable(self.host / "processor/kcfg-plan", '#!/bin/sh\nprintf "%s\\n" "$@"\n')
-        self.executable(self.bin / "uv", '#!/bin/sh\nexit 72\n')
+        for tool in ("uv", "make"):
+            self.executable(self.bin / tool, '#!/bin/sh\nprintf "%s\\n" "$0" >> "$LOG"\nexit 72\n')
         other, graph, locks = (self.base / name for name in ("second trace.tsv", "board graph.tsv", "locked.config"))
-        self.settings(EXTRA_TRACES=[str(other)], DEPENDENCY_GRAPH=os.path.relpath(graph, ROOT), FORCE_CONFIG=locks)
+        self.settings(EXTRA_TRACES=[str(other)], DEPENDENCY_GRAPH=os.path.relpath(graph, ROOT), FORCE_CONFIG=locks,
+                      KERNEL_CC="missing-fixture-compiler")
         expected = [str(self.work / "profile/campaign"), str(self.work / "trace.tsv"), str(self.work / "plan"),
                     "--graph", str(graph), "--force", str(locks), "--also", str(other)]
-        self.assertEqual(self.cli("--plan").stdout.splitlines(), expected)
-        self.assertEqual(self.cli("--plan", "--batch").stdout.splitlines(), [*expected, "--batch"])
+        prefix = self.deps / "llvm/bin"
+        native = ["--kbuild", "-s", "--no-print-directory", "-C", str(self.deps / "linux"), "-j8", "ARCH=x86_64",
+                  f"LLVM={prefix}/", f"HOSTCC={prefix}/clang", f"HOSTCXX={prefix}/clang++", "KBUILD_ABS_SRCTREE=1",
+                  "LOCALVERSION=-kcfg-candidate", "CC=missing-fixture-compiler"]
+        for options in ([], ["--batch"], ["--check-normalization"], ["--batch", "--check-normalization"],
+                        ["--check-normalization", "--batch"]):
+            with self.subTest(options=options):
+                self.assertEqual(self.cli("--plan", *options).stdout.splitlines(), [*expected, *options, *native])
+        for options in (["--unknown"], ["--batch", "--batch"], ["--check-normalization", "--check-normalization"]):
+            with self.subTest(options=options):
+                self.assertEqual(self.cli("--plan", *options, success=False).returncode, 2)
+        self.assertFalse(self.log.exists())
 
     def test_plan_exports_from_capture_environment_when_graph_is_unspecified(self):
         self.executable(self.host / "processor/kcfg-plan", '#!/bin/sh\nprintf "%s\\n" "$@"\n')
@@ -242,9 +254,11 @@ Path(os.environ['LOG']).write_text(json.dumps([sys.argv[1:], [os.environ[k] for 
         recorded.touch()
         for native in (True, False):
             with self.subTest(native=native):
-                self.assertEqual(self.cli("--plan", "--batch").stdout.splitlines(),
-                                 [str(campaign), str(self.work / "trace.tsv"), str(self.work / "plan"),
-                                  "--graph", str(graph), "--batch"])
+                argv = self.cli("--plan", "--batch").stdout.splitlines()
+                expected = [str(campaign), str(self.work / "trace.tsv"), str(self.work / "plan"),
+                            "--graph", str(graph), "--batch", "--kbuild"]
+                self.assertEqual(argv[:len(expected)], expected)
+                self.assertIn("ARCH=riscv", argv[len(expected):])
                 args, env = json.loads(self.log.read_text())
                 self.assertEqual(args, ["run", "--script", str(ROOT / "scripts/export_graph.py"),
                                         "--linux", str(self.deps / "linux"), "--config", str(campaign / "baseline.config"),
@@ -253,6 +267,123 @@ Path(os.environ['LOG']).write_text(json.dumps([sys.argv[1:], [os.environ[k] for 
                 self.assertEqual(env, ["riscv", str(self.deps / "llvm/bin/clang"), str(ld), "-O2 -g0"])
             if native:
                 recorded.unlink()
+
+    def candidate_source(self, linux):
+        (linux / "drivers").mkdir(parents=True)
+        (linux / "drivers/late.c").touch()
+        (linux / "Makefile").write_text('''define run_target
+printf '%s\\n' $@ >> "$(LOG)"; test "$(FAIL_TARGET)" != "$@"
+endef
+olddefconfig:
+	@$(run_target)
+	@while IFS= read -r line; do \\
+	    case "$$line" in \\
+	        CONFIG_LATE=m) printf '%s\\n' CONFIG_HIDDEN_DEFAULT=y '# CONFIG_LATE is not set' ;; \\
+	        *) printf '%s\\n' "$$line" ;; \\
+	    esac; \\
+	done < "$(O)/.config" > "$(O)/.config.tmp"
+	@mv "$(O)/.config.tmp" "$(O)/.config"
+bzImage:
+	@$(run_target)
+	@mkdir -p "$(O)/arch/x86/boot" "$(O)/include/config"
+	@cp "$(O)/.config" "$(O)/arch/x86/boot/bzImage"
+	@printf '6.12%s\\n' "$(LOCALVERSION)" > "$(O)/include/config/kernel.release"
+modules:
+	@$(run_target)
+modules_install:
+	@$(run_target)
+	@mkdir -p "$(MODLIB)"; touch "$(MODLIB)/modules.order"
+''')
+
+    def candidate_plan(self):
+        campaign, plan = self.work / "profile/campaign", self.work / "plan"
+        campaign.mkdir(parents=True)
+        plan.mkdir()
+        for path, content in (
+            (campaign / "campaign.id", "1" * 64 + "\n"),
+            (campaign / "build.json", '{"arch":"x86_64"}\n'),
+            (campaign / "baseline.config", "CONFIG_MODULES=y\nCONFIG_LATE=y\n"),
+            (campaign / "scope.tsv", "1\tCONFIG_LATE\tlate\tauto\tdrivers/late.c\n"),
+            (campaign / "coverage.tsv", "1\t1\n"),
+            (plan / "campaign.id", "1" * 64 + "\n"),
+            (plan / "changes.tsv", "CONFIG_LATE\ty\tm\n"),
+            (plan / "modules-load.late", "late\n"),
+            (plan / "requested.config", "CONFIG_MODULES=y\nCONFIG_LATE=m\n"),
+        ):
+            path.write_text(content)
+        return plan / "requested.config"
+
+    def test_candidate_build_and_package_use_effective_config(self):
+        llvm = self.sdk()
+        linux, sysroot = (self.base / name for name in ("board sources", "host sysroot"))
+        self.candidate_source(linux)
+        requested = self.candidate_plan()
+        initial = requested.read_bytes() + b"CONFIG_BOARD_SETTING=42\n"
+        requested.write_bytes(initial)
+        self.settings(LINUX_SRC=os.path.relpath(linux, ROOT), LLVM_PREFIX=os.path.relpath(llvm, ROOT),
+                      SYSROOT=os.path.relpath(sysroot, ROOT), HOSTCC=os.path.relpath(llvm / "bin/clang", ROOT),
+                      HOSTCXX="host-cxx", KERNEL_CC="fixture-clang", JOBS=1, RELEASE_SUFFIX="-board",
+                      KBUILD_ARGS=["KCFLAGS=-O2 -g0", "CROSS_COMPILE=board-"], DEPENDENCY_GRAPH=self.base / "graph")
+        (self.bin / "fixture-clang").symlink_to(llvm / "bin/clang")
+        self.env["PATH"] = f"{os.path.relpath(self.bin, ROOT)}:{os.environ['PATH']}"
+        ambient = ("MAKEFLAGS", "MFLAGS", "KCONFIG_ALLCONFIG", "KBUILD_OUTPUT", "KBUILD_EXTMOD", "KBUILD_EXTMOD_OUTPUT")
+        self.env.update(dict.fromkeys(ambient, "ambient"))
+        context = self.base / "context"
+        self.env["CONTEXT"] = str(context)
+        record = f'''#!{sys.executable} -I
+import json, os, sys
+with open(os.environ['CONTEXT'], 'a') as stream:
+    print(json.dumps([sys.argv[1:], os.getcwd(), [os.environ.get(key) for key in {ambient!r} + ('PATH', 'LD_LIBRARY_PATH')]]), file=stream)
+'''
+        self.executable(self.host / "processor/kcfg-plan", record)
+        make = shutil.which("make")
+        self.executable(self.bin / "make", record + f"os.execv({make!r}, [{make!r}, *sys.argv[1:]])\n")
+
+        self.cli("--plan", "--batch", "--check-normalization")
+        self.cli("--build-kernel", "candidate")
+        planner, normalize, *_ = [json.loads(line) for line in context.read_text().splitlines()]
+        native = planner[0][planner[0].index("--kbuild") + 1:]
+        self.assertEqual(native, ["-s", "--no-print-directory", "-C", str(linux), "-j1", "ARCH=x86_64",
+                                  f"LLVM={llvm}/bin/", f"HOSTCC={llvm}/bin/clang", "HOSTCXX=host-cxx",
+                                  *(f"{key}=--sysroot={sysroot}" for key in ("HOSTCFLAGS", "HOSTCXXFLAGS", "HOSTLDFLAGS")),
+                                  "KCFLAGS=-O2 -g0", "CROSS_COMPILE=board-", "KBUILD_ABS_SRCTREE=1",
+                                  "LOCALVERSION=-board-candidate", f"CC={ROOT}/{os.path.relpath(self.bin, ROOT)}/fixture-clang"])
+        self.assertEqual(normalize[0], [*native, f"O={self.work}/candidate/kernel", "KCONFIG_CONFIG=.config", "olddefconfig"])
+        self.assertEqual(planner[1:], normalize[1:])
+        self.assertEqual(planner[1:], [str(ROOT), [None] * len(ambient) + [f"{llvm}/bin:{self.env['PATH']}", f"{llvm}/lib"]])
+        self.assertEqual(self.log.read_text().splitlines(), ["olddefconfig", "bzImage", "modules", "modules_install"])
+        effective = b"CONFIG_MODULES=y\nCONFIG_HIDDEN_DEFAULT=y\n# CONFIG_LATE is not set\nCONFIG_BOARD_SETTING=42\n"
+        self.assertEqual(requested.read_bytes(), initial)
+        self.assertEqual((self.work / "candidate/.config").read_bytes(), effective)
+        with tarfile.open(self.work / "packages/kernel-candidate.tar.gz") as bundle:
+            release = "6.12-board-candidate"
+            self.assertEqual(bundle.extractfile(f"kernel-candidate/boot/config-{release}").read(), effective)
+            self.assertEqual(bundle.extractfile(f"kernel-candidate/boot/vmlinuz-{release}").read(), effective)
+            self.assertEqual(bundle.extractfile("kernel-candidate/modules-load.late").read(), b"late\n")
+
+    def test_candidate_rejects_invalid_plan_before_normalizing(self):
+        self.sdk()
+        self.candidate_source(self.deps / "linux")
+        requested = self.candidate_plan()
+        requested.with_name("modules-load.late").write_text("unreviewed\n")
+        self.settings()
+        result = self.cli("--build-kernel", "candidate", success=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("invalid deferred-module list", result.stderr)
+        self.assertFalse(self.log.exists())
+
+    def test_candidate_propagates_normalization_and_build_errors(self):
+        self.sdk()
+        self.candidate_source(self.deps / "linux")
+        for target, expected in (("olddefconfig", ["olddefconfig"]), ("bzImage", ["olddefconfig", "bzImage"])):
+            with self.subTest(target=target):
+                self.work = self.base / target
+                self.log.unlink(missing_ok=True)
+                self.candidate_plan()
+                self.settings(JOBS=1, KBUILD_ARGS=[f"FAIL_TARGET={target}"])
+                self.assertEqual(self.cli("--build-kernel", "candidate", success=False).returncode, 2)
+                self.assertEqual(self.log.read_text().splitlines(), expected)
+                self.assertFalse((self.work / "packages/kernel-candidate.tar.gz").exists())
 
     def test_deferred_modules_require_modules_build_target(self):
         self.sdk()

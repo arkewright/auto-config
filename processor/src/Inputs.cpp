@@ -134,7 +134,6 @@ Result<Baseline> parseBaseline(Text const text) {
         if (not parsed.entries.emplace(name, Baseline::Entry{index, value}).second)
             return lines.error("duplicate Kconfig symbol");
     }
-    if (parsed.entries.empty()) return std::unexpected{"no Kconfig entries"};
     return parsed;
 }
 
@@ -212,7 +211,33 @@ std::optional<bool> bit(Text const value) {
     return std::nullopt;
 }
 
+Text configValue(Baseline const &config, std::string const &name) {
+    auto const it = config.entries.find(name);
+    if (it == config.entries.end()) return "n";
+    if (it->second.value != Setting::other) return settingText(it->second.value);
+    auto const line = Text{config.lines[it->second.line]};
+    return line.substr(line.find('=') + 1);
+}
+
 } // namespace
+
+Result<void> compareConfigValues(Text const requested, Text const effective) {
+    auto const want = parseBaseline(requested), got = parseBaseline(effective);
+    if (not want) return std::unexpected{"requested.config: " + want.error()};
+    if (not got) return std::unexpected{"normalized .config: " + got.error()};
+    std::string first;
+    std::size_t differences{};
+    auto compare = [&](std::string const &name) {
+        auto const before = configValue(*want, name), after = configValue(*got, name);
+        if (before != after and ++differences == 1)
+            first = name + ": " + std::string{before} + " -> " + std::string{after};
+    };
+    for (auto const &[name, _] : want->entries) compare(name);
+    for (auto const &[name, _] : got->entries) if (not want->entries.contains(name)) compare(name);
+    if (differences > 1) first += " (+" + std::to_string(differences - 1) + " more)";
+    if (differences) return std::unexpected{std::move(first)};
+    return {};
+}
 
 Result<Opinions> parseOpinions(Text const text) {
     Opinions opinions;
@@ -245,6 +270,7 @@ Result<Campaign> parseCampaign(CampaignText const &inputs) {
     if (not id) return std::unexpected{"campaign.id: expected 64 lowercase hexadecimal digits and LF"};
     auto baseline = parseBaseline(inputs.baseline);
     if (not baseline) return std::unexpected{"baseline.config: " + baseline.error()};
+    if (baseline->entries.empty()) return std::unexpected{"baseline.config: no Kconfig entries"};
     auto units = parseScope(inputs.scope);
     if (not units) return std::unexpected{"scope.tsv: " + units.error()};
     auto const coverage = addCoverage(*units, inputs.coverage);
