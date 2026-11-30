@@ -12,7 +12,8 @@
 | `./kcfg --build-kernel baseline` | 使用相同基线设置构建和打包无插桩的对照内核。 |
 | `./kcfg --plan` | 打开原配置与当前配置的对照编辑器。按 `a` 分析，按 `s` 存草稿，按 `A` 应用到 `$WORK/plan/`。 |
 | `./kcfg --plan --batch` | 无终端时直接分析并应用，忽略交互设置和草稿。加 `--check-normalization` 可在应用前比对原生配置值。 |
-| `./kcfg --build-kernel candidate` | 对处理器提出的配置运行 `olddefconfig`，构建无插桩内核，输出部署包和 `$WORK/candidate/.config`。 |
+| `./kcfg --review` | 对已保存的方案运行 `olddefconfig`，打开独立复核界面。可修改请求后再复核，也可直接编译。重开时恢复最近一次结果。 |
+| `./kcfg --build-kernel candidate` | 不进入界面，按最近一次复核的实际配置构建并打包；尚未复核时，先对分析请求运行 `olddefconfig`。 |
 
 `./kcfg --help` 可直接查看命令。多块板可以各存一份完整配置，例如 `./kcfg --env /data/visionfive.env --build-kernel`。`--env` 放在动作前；配置内的相对路径以仓库根目录为准。发行包和目标设备都不需要这份文件。
 
@@ -86,7 +87,7 @@ FTXUI_DIR=/opt/ftxui/lib/cmake/ftxui
 
 `TRACE` 是第一份快照，默认 `$WORK/trace.tsv`。其他启动取得的同构建快照可写成 `EXTRA_TRACES=(/data/second.tsv /data/third.tsv)`。`FORCE_CONFIG` 可指向每行一个 `CONFIG_名称=y/m/n` 赋值的文件。`DEPENDENCY_GRAPH` 可指定同一源码、架构和基线的解析器导出文件；留空时，主机通过 `uv` 运行外部解析器生成依赖图。
 
-`--plan` 中可单击配置行查看详情，单击当前值进行编辑；键盘用 `/` 搜索、用 `i` 编辑，按 `?` 查看[完整操作](../processor/README.md)。要在应用前查看 `olddefconfig` 会改动的值，按 `S` 打开设置并开启比对，默认关闭。草稿保存在 `$WORK/plan.draft`；应用写入新的 `plan/`。`report.tsv` 解释决定，`requested.config` 是请求，`modules-load.late` 列出计划延迟加载的模块。候选内核按 `olddefconfig` 生成的实际配置编译，结果保存在 `$WORK/candidate/.config` 和部署包中。
+`--plan` 中可单击配置行查看详情，单击当前值进行编辑；键盘用 `/` 搜索、用 `i` 编辑，按 `?` 查看[完整操作](../processor/README.md)。要在应用前查看 `olddefconfig` 会改动的值，按 `S` 打开设置并开启比对，默认关闭。草稿保存在 `$WORK/plan.draft`；应用写入新的 `plan/`。`report.tsv` 解释决定，`requested.config` 是请求，`modules-load.late` 列出计划延迟加载的模块。应用后用 `--review` 打开[原生配置复核](../processor/README.md#应用后复核实际配置)，调整时仍能查看最初的命中和理由。候选内核的实际配置保存在 `$WORK/candidate/.config` 和部署包中。
 
 ## 部署包和板端脚本
 

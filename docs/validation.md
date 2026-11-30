@@ -11,7 +11,7 @@ just check
 just replay build/replay-01
 ```
 
-第一条命令运行宿主组件测试，包括构建流程在请求值发生变化时按实际配置打包。安装了 tmux 时，还会在真实终端中用鼠标和 Vim 快捷键编辑同一份草稿，并检查窄屏操作和配置比对失败后的恢复。要用原生 Kconfig 检验依赖决策和隐藏默认值的恢复，在 `TOOLS_CMAKE_ARGS` 中加入 `-DKCFG_NATIVE_CONF=/绝对路径/scripts/kconfig/conf`，指向已构建的目标内核配置工具，再重建宿主工具。
+第一条命令运行宿主组件测试。安装了 tmux 时，会在真实终端检查分析和复核两个界面的键盘、鼠标和窄屏操作。要同时测试原生 Kconfig，在 `TOOLS_CMAKE_ARGS` 中加入 `-DKCFG_NATIVE_CONF=/绝对路径/scripts/kconfig/conf`，指向已构建的内核配置工具，再重建宿主工具。复核用例先让隐藏数值随依赖变化，使一个启动命中的开关从 `y` 变为 `n`；分别测试保留该差异直接构建，以及修改依赖后重新复核并构建。
 
 第二条命令在新目录中建立适合 Ubuntu 客体的小型配置，调用公开入口构建三版内核并运行四次启动。额外软件和离线运行方法见 [QEMU 测试说明](../qemu/README.md)。
 
@@ -36,6 +36,7 @@ tests/check-initializer.sh build/replay-01 build/replay-01/init-test
 
 - **x86_64 原生配置**：用 Linux 7.4-rc3 实际运行 `allyesconfig`。原件已启用模块和跟踪点；关闭 `CONFIG_TRIM_UNUSED_KSYMS` 后运行 `olddefconfig`。这次全选实验止于配置生成。
 - **请求与实际配置不同**：x86_64 实验中请求关闭 `CONFIG_ACPI_HOTPLUG_IOAPIC`。开启比对后，处理器指出原生 `olddefconfig` 会把 `n` 改为 `y`；默认模式保留请求，候选内核成功编译，部署包中的配置为 `y`。
+- **应用后复核**：在 x86_64 采集方案中，请求关闭的 `CONFIG_ACPI_HOTPLUG_IOAPIC` 被原生配置恢复为 `y`。保留这项差异，在复核界面将 `CONFIG_IKCONFIG` 从 `m` 改为 `y` 并再运行一次 `olddefconfig`。部署包自动移除延迟加载项 `configs`；从包内镜像启动 Ubuntu，未加载该模块也通过了读取内核配置的负载。
 - **x86_64 编译与运行**：另用精简配置、LLVM 23.1.4 和 Ubuntu Base 24.04.4，通过自动发现的观测清单生成候选配置。ELF 装载保持内建，代码页 850 已关闭；候选在就绪后加载 `configs.ko` 时通过负载，省略该模块时在负载阶段失败。单独运行的初始化测试也通过。
 - **riscv64 交叉构建**：精简配置的基线、采集和候选均已构建并打包。采集包包含 `Image`、设备树和树外控制模块；候选输入使用模拟快照，包中包含延迟模块 `configs.ko`。
 - **板端安装**：在隔离的启动目录和模块目录中运行包内 `deploy.sh`，测试安装路径及创建、更新 initramfs 和更新 GRUB 的调用顺序。实板启动和负载需按[实板教程](board.md)验证。

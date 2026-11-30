@@ -354,7 +354,9 @@ subprocess.run([ar, 'rcST', 'vmlinux.a', 'drivers/left.o'], cwd=obj, check=True)
         for options in ([], ["--batch"], ["--check-normalization"], ["--batch", "--check-normalization"],
                         ["--check-normalization", "--batch"]):
             with self.subTest(options=options):
-                self.assertEqual(self.cli("--plan", *options).stdout.splitlines(), [*expected, *options, *native])
+                proc = self.cli("--plan", *options)
+                self.assertEqual(proc.stdout.splitlines(), [*expected, *options, *native])
+                self.assertEqual("--review" in proc.stderr, "--batch" not in options)
         for options in (["--unknown"], ["--batch", "--batch"], ["--check-normalization", "--check-normalization"]):
             with self.subTest(options=options):
                 self.assertEqual(self.cli("--plan", *options, success=False).returncode, 2)
@@ -396,11 +398,12 @@ Path(os.environ['LOG']).write_text(json.dumps([sys.argv[1:], [os.environ[k] for 
         (linux / "Makefile").write_text('''define run_target
 printf '%s\\n' $@ >> "$(LOG)"; test "$(FAIL_TARGET)" != "$@"
 endef
+allow_late = $(filter CONFIG_ALLOW_LATE=y,$(file <$(O)/.config))
 olddefconfig:
 	@$(run_target)
 	@while IFS= read -r line; do \\
-	    case "$$line" in \\
-	        CONFIG_LATE=m) printf '%s\\n' CONFIG_HIDDEN_DEFAULT=y '# CONFIG_LATE is not set' ;; \\
+	    case "$$line:$(allow_late)" in \\
+	        CONFIG_LATE=m:) printf '%s\\n' CONFIG_HIDDEN_DEFAULT=y '# CONFIG_LATE is not set' ;; \\
 	        *) printf '%s\\n' "$$line" ;; \\
 	    esac; \\
 	done < "$(O)/.config" > "$(O)/.config.tmp"
@@ -481,7 +484,13 @@ with open(os.environ['CONTEXT'], 'a') as stream:
             release = "6.12-board-candidate"
             self.assertEqual(bundle.extractfile(f"kernel-candidate/boot/config-{release}").read(), effective)
             self.assertEqual(bundle.extractfile(f"kernel-candidate/boot/vmlinuz-{release}").read(), effective)
-            self.assertEqual(bundle.extractfile("kernel-candidate/modules-load.late").read(), b"late\n")
+            self.assertEqual(bundle.extractfile("kernel-candidate/modules-load.late").read(), b"")
+        self.assertEqual(requested.with_name("modules-load.late").read_text(), "late\n")
+        self.review([(2, None)], graph=self.base / "graph")
+        reviewed = json.loads(context.read_text().splitlines()[-1])
+        self.assertEqual(reviewed[0][:-3], native)
+        self.assertEqual(reviewed[0][-2:], ["KCONFIG_CONFIG=.config", "olddefconfig"])
+        self.assertEqual(reviewed[1:], normalize[1:])
 
     def test_candidate_rejects_invalid_plan_before_normalizing(self):
         self.sdk()
@@ -489,10 +498,11 @@ with open(os.environ['CONTEXT'], 'a') as stream:
         requested = self.candidate_plan()
         requested.with_name("modules-load.late").write_text("unreviewed\n")
         self.settings()
-        result = self.cli("--build-kernel", "candidate", success=False)
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("invalid deferred-module list", result.stderr)
-        self.assertFalse(self.log.exists())
+        for action in (("--build-kernel", "candidate"), ("--review",)):
+            result = self.cli(*action, success=False)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("invalid deferred-module list", result.stderr)
+            self.assertFalse(self.log.exists())
 
     def test_candidate_propagates_normalization_and_build_errors(self):
         self.sdk()
@@ -507,18 +517,151 @@ with open(os.environ['CONTEXT'], 'a') as stream:
                 self.assertEqual(self.log.read_text().splitlines(), expected)
                 self.assertFalse((self.work / "packages/kernel-candidate.tar.gz").exists())
 
-    def test_deferred_modules_require_modules_build_target(self):
+    def review(self, responses, *, graph=None, code=0):
+        steps, screens = self.base / "responses", self.base / "screens"
+        steps.write_text(json.dumps(responses))
+        screens.write_text("")
+        self.executable(self.host / "processor/kcfg-plan", f'''#!{sys.executable} -I
+import json, os, sys
+from pathlib import Path
+mode, plan, request, effective, out, flag, graph = sys.argv[1:]
+plan, request, effective, out = map(Path, (plan, request, effective, out))
+assert (mode, flag) == ('--review', '--graph')
+assert request.parent == effective.parent and request.name == 'requested.config' and effective.name == 'effective.config'
+assert request.parent == (plan / 'review/current').resolve()
+assert not out.exists()
+with open({str(screens)!r}, 'a') as log:
+    print(json.dumps([str(plan), graph, request.parent.name, request.read_text(), effective.read_text(), str(out)]), file=log)
+steps = Path({str(steps)!r})
+pending = json.loads(steps.read_text())
+status, text, *redirect = pending.pop(0)
+steps.write_text(json.dumps(pending))
+if text is not None:
+    out.write_text(text)
+if redirect:
+    link = out.parent / 'competing-review'
+    link.symlink_to(redirect[0])
+    os.replace(link, plan / 'review/current')
+sys.exit(status)
+''')
+        proc = self.cli("--review", success=False)
+        self.assertEqual(proc.returncode, code, proc.stdout + proc.stderr)
+        self.assertEqual(json.loads(steps.read_text()), [])
+        shown = [json.loads(row) for row in screens.read_text().splitlines()]
+        for plan, source, *_ in shown:
+            self.assertEqual(Path(plan), self.work / "plan")
+            self.assertEqual(Path(source), graph or self.work / "profile/campaign/dependencies.tsv")
+        return shown
+
+    def test_review_rounds_resume_submitted_requests_and_build_the_displayed_result(self):
         self.sdk()
-        self.settings(KERNEL_TARGETS=["Image"])
+        self.candidate_source(self.deps / "linux")
+        plan = self.candidate_plan().parent
+        initial = {p.name: p.read_bytes() for p in plan.iterdir()}
+        graph = self.base / "custom graph.tsv"
+        self.settings(DEPENDENCY_GRAPH=graph, JOBS=1)
+        original = initial["requested.config"].decode()
+        edited = original + "CONFIG_REVIEW_SETTING=y\n"
+        closed = self.review([(3, edited), (3, None), (2, None)], graph=graph)
+        self.assertEqual([r[3] for r in closed], [original, edited, edited])
+        self.assertEqual(len({r[2] for r in closed}), 3)
+        self.assertEqual(len({r[5] for r in closed}), 3)
+        first, last = closed[0][2], closed[-1][2]
+        self.assertNotIn("CONFIG_LATE=m", closed[-1][4])
+        review = plan / "review"
+        self.assertEqual((review / "current").readlink(), Path(last))
+        self.assertEqual({p.name for p in review.iterdir()}, {r[2] for r in closed} | {"current"})
+        self.assertFalse((self.work / "candidate").exists())
+        self.assertEqual(self.log.read_text().splitlines(), ["olddefconfig"] * 3)
+
+        # Another open session selects a different round while this one chooses Build.
+        reopened = self.review([(0, None, first)], graph=graph)
+        self.assertEqual(reopened[0][2:5], closed[-1][2:5])
+        self.assertEqual((review / "current").readlink(), Path(first))
+        self.assertEqual(self.log.read_text().splitlines(), ["olddefconfig"] * 3 + ["bzImage", "modules", "modules_install"])
+        with tarfile.open(self.work / "packages/kernel-candidate.tar.gz") as bundle:
+            for prefix in ("config", "vmlinuz"):
+                payload = bundle.extractfile(f"kernel-candidate/boot/{prefix}-6.12-kcfg-candidate").read()
+                self.assertEqual(payload, closed[-1][4].encode())
+            self.assertEqual(bundle.extractfile("kernel-candidate/modules-load.late").read(), b"")
+        self.assertEqual({name: (plan / name).read_bytes() for name in initial}, initial)
+
+    def test_review_build_with_edits_normalizes_once_and_keeps_effective_modules(self):
+        self.sdk()
+        self.candidate_source(self.deps / "linux")
+        requested = self.candidate_plan()
+        campaign = self.work / "profile/campaign"
+        for index, name in enumerate(("KEEP_EARLY", "NOW_BUILTIN"), 2):
+            for path, extra in ((campaign / "baseline.config", f"CONFIG_{name}=m\n"), (requested, f"CONFIG_{name}=m\n"),
+                                (campaign / "coverage.tsv", f"{index}\t3\n"), (campaign / "scope.tsv",
+                                 f"unit\t{index}\t{name}.o\t{name}.c\nowner\t{index}\tCONFIG_{name}\t{name.lower()}\tauto\n")):
+                with path.open("a") as stream:
+                    stream.write(extra)
+        requested.with_name("modules-load.late").write_text("late\nnow_builtin\n")
+        self.settings(JOBS=1)
+        edited = requested.read_text().replace("CONFIG_NOW_BUILTIN=m", "CONFIG_NOW_BUILTIN=y") + "CONFIG_ALLOW_LATE=y\n"
+        opened = self.review([(0, edited)])
+        current = requested.parent / "review/current"
+        self.assertNotEqual(current.readlink(), Path(opened[0][2]))
+        self.assertEqual((current / "requested.config").read_text(), edited)
+        self.assertEqual((current / "effective.config").read_text(), edited)
+        self.assertEqual((self.work / "candidate/.config").read_text(), edited)
+        with tarfile.open(self.work / "packages/kernel-candidate.tar.gz") as bundle:
+            self.assertEqual(bundle.extractfile("kernel-candidate/modules-load.late").read(), b"late\n")
+        self.assertEqual(self.log.read_text().splitlines(), ["olddefconfig"] * 2 + ["bzImage", "modules", "modules_install"])
+
+    def test_review_failures_leave_previous_pass_buildable_noninteractively(self):
+        self.sdk()
+        self.candidate_source(self.deps / "linux")
+        requested = self.candidate_plan()
+        review = requested.parent / "review"
+        self.settings(KBUILD_ARGS=["FAIL_TARGET=olddefconfig"], JOBS=1)
+        self.review([], code=2)
+        self.assertEqual(list(review.iterdir()), [])
+        self.settings(JOBS=1)
+        first = self.review([(2, None)])[0]
+        self.settings(KBUILD_ARGS=["FAIL_TARGET=olddefconfig"], JOBS=1)
+        self.review([(3, requested.read_text() + "CONFIG_EDIT=y\n")], code=2)
+        self.review([(1, None)], code=1)
+        self.assertEqual({p.name for p in review.iterdir()}, {"current", first[2]})
+        self.assertEqual((review / "current").readlink(), Path(first[2]))
+        self.assertFalse((self.work / "candidate").exists())
+        self.log.unlink()
+        self.cli("--build-kernel", "candidate")
+        self.assertEqual(self.log.read_text().splitlines(), ["bzImage", "modules", "modules_install"])
+        self.assertEqual((self.work / "candidate/.config").read_text(), first[4])
+
+    def test_only_effective_deferred_modules_require_modules_build_target(self):
+        self.sdk()
+        self.candidate_source(self.deps / "linux")
+        self.settings(KERNEL_TARGETS=["bzImage"])
         result = self.cli("--build-kernel", success=False)
         self.assertIn("modules", result.stderr)
-        plan = self.work / "plan"
-        plan.mkdir(parents=True)
-        (plan / "modules-load.late").write_text("configs\n")
-        (plan / "requested.config").write_text("CONFIG_IKCONFIG=m\n")
-        result = self.cli("--build-kernel", "candidate", success=False)
-        self.assertIn("modules", result.stderr)
-        self.assertFalse((self.work / "candidate/kernel").exists())
+        for mode in ("off", "builtin", "modular", "modules disabled"):
+            with self.subTest(mode=mode):
+                self.work = self.base / mode
+                self.log.unlink(missing_ok=True)
+                requested = self.candidate_plan()
+                submitted = requested.read_text()
+                if mode == "builtin":
+                    submitted = submitted.replace("CONFIG_LATE=m", "CONFIG_LATE=y")
+                elif mode in {"modular", "modules disabled"}:
+                    submitted += "CONFIG_ALLOW_LATE=y\n"
+                if mode == "modules disabled":
+                    submitted = submitted.replace("CONFIG_MODULES=y", "# CONFIG_MODULES is not set")
+                self.settings(KERNEL_TARGETS=["bzImage"])
+                self.review([(0, submitted)], code=int(mode == "modular"))
+                if mode == "modular":
+                    self.assertEqual(self.log.read_text().splitlines(), ["olddefconfig", "olddefconfig"])
+                    self.assertFalse((self.work / "candidate/kernel").exists())
+                    self.assertFalse((self.work / "packages/kernel-candidate.tar.gz").exists())
+                    self.settings(KERNEL_TARGETS=["bzImage", "modules"])
+                    self.cli("--build-kernel", "candidate")
+                    self.assertEqual((self.work / "candidate/modules-load.late").read_text(), "late\n")
+                else:
+                    self.assertEqual(self.log.read_text().splitlines(), ["olddefconfig", "olddefconfig", "bzImage"])
+                    with tarfile.open(self.work / "packages/kernel-candidate.tar.gz") as bundle:
+                        self.assertEqual(bundle.extractfile("kernel-candidate/modules-load.late").read(), b"")
 
 
 if __name__ == "__main__":

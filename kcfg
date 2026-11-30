@@ -8,6 +8,7 @@ usage() {
         '  --build-tools                       build or reuse LLVM, then build the plugin and processor' \
         '  --build-kernel [profile|baseline|candidate]   configure, build and package (default: profile)' \
         '  --plan [--batch] [--check-normalization]   review or apply a plan, optionally preview Kbuild normalization' \
+        '  --review                            compare a saved analysis with olddefconfig, revise or build' \
         'Settings: cp .env.example .env and edit .env; board instructions: docs/board.md'
 }
 fail() { printf 'kcfg: %s\n' "$*" >&2; exit 1; }
@@ -21,7 +22,7 @@ fi
 action=${1:---help}
 case $action in
     --help|-h) usage; exit 0 ;;
-    --init-deps|--build-tools) (( $# == 1 )) || invalid ;;
+    --init-deps|--build-tools|--review) (( $# == 1 )) || invalid ;;
     --build-kernel) (( $# <= 2 )) && [[ ${2:-profile} =~ ^(baseline|profile|candidate)$ ]] || invalid ;;
     --plan)
         shift
@@ -169,11 +170,57 @@ discover_kernel() {
     cmp -s -- "$config" "$obj/.config" || fail 'discovery changed the effective kernel configuration'
 }
 
-build_kernel() {
-    local role=$1 obj="$WORK/$1/kernel" compiler localversion="$RELEASE_SUFFIX-$1" campaign="$WORK/profile/campaign"
+# Publish the submitted request and the exact result together. A failed pass leaves current unchanged.
+normalize_review_round() {
+    local request=$1 obj="$scratch/kernel" stage
+    stage=$(mktemp -d -- "$scratch/round-XXXXXXXX")
+    mkdir -p -- "$obj"
+    cp -- "$request" "$stage/requested.config"
+    cp -- "$stage/requested.config" "$obj/.config"
+    kmake olddefconfig
+    cp -- "$obj/.config" "$stage/effective.config"
+
+    round="$review/${stage##*/}"
+    mv -T -- "$stage" "$round"
+    ln -s -- "${round##*/}" "$scratch/current"
+    mv -fT -- "$scratch/current" "$review/current"
+}
+
+candidate_kernel() (
+    local review="$plan/review" round=
+    if [[ -L $review/current ]]; then round=$(realpath -e -- "$review/current"); fi
+    if [[ $action == --review ]]; then
+        local scratch next status i=0 graph=${DEPENDENCY_GRAPH:-$campaign/dependencies.tsv}
+        mkdir -p -- "$review"
+        scratch=$(mktemp -d -- "$review/.session-XXXXXXXX")
+        trap 'rm -rf -- "$scratch"' EXIT
+        if [[ -z $round ]]; then normalize_review_round "$plan/requested.config"; fi
+        while :; do
+            next="$scratch/next-$((++i)).config"
+            status=0
+            "$HOST_BUILD/processor/kcfg-plan" --review "$plan" "$round/requested.config" "$round/effective.config" \
+                "$next" --graph "$graph" || status=$?
+            case $status in
+                0|3) ;;               # Build, or run olddefconfig and reopen review.
+                2) return 0 ;;        # Close without compiling.
+                *) return "$status" ;;
+            esac
+            if [[ -f $next ]]; then normalize_review_round "$next"
+            elif (( status == 3 )); then normalize_review_round "$round/requested.config"; fi
+            if (( status == 0 )); then break; fi
+        done
+    fi
+    compile_kernel "${round:+$round/effective.config}"
+)
+
+candidate_late_modules() {
+    capture effective-late --campaign "$campaign" --plan "$plan" --config "$obj/.config"
+}
+
+compile_kernel() {
+    local effective=${1:-} obj="$WORK/$role/kernel" late="$WORK/$role/modules-load.late"
     local discovery="$WORK/profile/discovery" ar="$LLVM_PREFIX/bin/llvm-ar" context="$WORK/baseline/.kcfg-build-context"
     local id image boot_tree="arch/$ARCH/boot"
-    clean_kbuild_environment
     case $ARCH in
         x86|x86_64|i386) image=bzImage; boot_tree=arch/x86/boot ;;
         arm) image=zImage ;;
@@ -184,22 +231,25 @@ build_kernel() {
         if [[ -d $LINUX_SRC/$boot_tree/dts ]]; then KERNEL_TARGETS+=(dtbs); fi
     fi
     : "${KERNEL_IMAGE:=$boot_tree/${KERNEL_TARGETS[0]}}"
-    if [[ $role == candidate && ! -f $WORK/plan/requested.config ]]; then fail 'run --plan before building the candidate'; fi
-    if [[ $role == profile || ( $role == candidate && -s $WORK/plan/modules-load.late ) ]]; then
-        [[ " ${KERNEL_TARGETS[*]} " == *' modules '* ]] || fail 'include modules in KERNEL_TARGETS for the collector or deferred modules'
+    if [[ $role == profile && " ${KERNEL_TARGETS[*]} " != *' modules '* ]]; then
+        fail 'include modules in KERNEL_TARGETS for the collector'
     fi
-    if [[ $role == candidate ]]; then
-        capture validate-plan --linux "$LINUX_SRC" --campaign "$campaign" --plan "$WORK/plan" --arch "$ARCH"
-    fi
-    compiler=$(resolve_kernel_cc) || fail "Clang not found: $KERNEL_CC"
-    KERNEL_CC=$compiler
     if [[ $role == profile && ( -e $campaign || -L $campaign ) ]]; then
         fail "use a new WORK or move the previous campaign at $campaign before rebuilding"
     fi
     mkdir -p -- "$WORK/$role"
     mkdir -- "$obj" || fail "use a new WORK or move the previous $WORK/$role before rebuilding"
     if [[ $role == baseline ]]; then rm -f -- "$context"; fi
-    configure_kernel
+    if [[ -n $effective ]]; then cp -- "$effective" "$obj/.config"; else configure_kernel; fi
+    if [[ $role == candidate && " ${KERNEL_TARGETS[*]} " != *' modules '* && -s $plan/modules-load.late ]]; then
+        local deferred
+        deferred=$(candidate_late_modules)
+        if [[ -n $deferred ]]; then
+            # Compilation hasn't started in this new directory. Release it for retry with the modules target.
+            rm -rf -- "$obj"
+            fail 'include modules in KERNEL_TARGETS for deferred modules'
+        fi
+    fi
     if [[ $role == profile ]]; then
         discover_kernel
         capture prepare --linux "$LINUX_SRC" --cc "$compiler" --plugin "$HOST_BUILD/plugin/kcfg_frontend.so" \
@@ -214,11 +264,28 @@ build_kernel() {
         kmake "CC=$KERNEL_CC" "M=$ROOT/driver" "MO=$WORK/profile/driver" modules
         capture coverage --linux "$LINUX_SRC" --nm "$LLVM_PREFIX/bin/llvm-nm" --ar "$ar" \
             --campaign "$campaign" --obj "$obj" --arch "$ARCH"
+    elif [[ $role == candidate ]]; then
+        candidate_late_modules > "$late"
+        if [[ -s $late && " ${KERNEL_TARGETS[*]} " != *' modules '* ]]; then
+            fail 'include modules in KERNEL_TARGETS for deferred modules'
+        fi
     fi
     source "$ROOT/scripts/bundle.bash"
     package_kernel
     cp -- "$obj/.config" "$WORK/$role/.config"
     if [[ $role == baseline ]]; then discovery_context > "$context"; fi
+}
+
+build_kernel() {
+    local role=$1 compiler localversion="$RELEASE_SUFFIX-$1" campaign="$WORK/profile/campaign" plan="$WORK/plan"
+    clean_kbuild_environment
+    if [[ $role == candidate ]]; then
+        [[ -f $plan/requested.config ]] || fail 'run --plan before reviewing or building the candidate'
+        capture validate-plan --linux "$LINUX_SRC" --campaign "$campaign" --plan "$plan" --arch "$ARCH"
+    fi
+    compiler=$(resolve_kernel_cc) || fail "Clang not found: $KERNEL_CC"
+    KERNEL_CC=$compiler
+    if [[ $role == candidate ]]; then candidate_kernel; else compile_kernel; fi
 }
 
 export_graph() {
@@ -247,11 +314,15 @@ process_trace() {
     compiler=$(resolve_kernel_cc) || compiler=$KERNEL_CC
     kbuild_arguments make_args "$compiler" "$RELEASE_SUFFIX-candidate"
     "$HOST_BUILD/processor/kcfg-plan" "$campaign" "$TRACE" "$WORK/plan" "${options[@]}" "$@" --kbuild "${make_args[@]}"
+    if [[ -z $batch ]]; then
+        printf '%s\n' 'Run --review with the same settings to compare the saved analysis with olddefconfig before building.' >&2
+    fi
 }
 
 case $action in
     --init-deps) init_deps ;;
     --build-tools) build_tools ;;
     --build-kernel) build_kernel "${2:-profile}" ;;
+    --review) build_kernel candidate ;;
     --plan) process_trace "$@" ;;
 esac

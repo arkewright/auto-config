@@ -1,8 +1,6 @@
-#include <kcfg/Plan.h>
+#include "ConfigFile.h"
+#include "TextInput.h"
 
-#include <algorithm>
-#include <array>
-#include <charconv>
 #include <cstdint>
 #include <set>
 #include <utility>
@@ -10,62 +8,8 @@
 namespace kcfg {
 namespace {
 
-using Text = std::string_view;
+using namespace input;
 constexpr unsigned kMaxId = 65535;
-
-struct Lines {
-    explicit Lines(Text const text) : remaining{text} {}
-
-    std::optional<Text> next() {
-        if (remaining.empty()) return std::nullopt;
-        auto const end = remaining.find('\n');
-        auto const line = remaining.substr(0, end);
-        remaining.remove_prefix(end == Text::npos ? remaining.size() : end + 1);
-        ++number;
-        return line;
-    }
-
-    std::unexpected<std::string> error(Text const description) const {
-        return std::unexpected{"line " + std::to_string(number) + ": " + std::string{description}};
-    }
-
-private:
-    Text remaining;
-    std::size_t number{};
-};
-
-template<std::size_t N>
-std::optional<std::array<Text, N>> fields(Text rest) {
-    std::array<Text, N> values{};
-    for (auto &value : values) {
-        auto const end = rest.find('\t');
-        if ((end == Text::npos) != (&value == &values.back())) return std::nullopt;
-        value = rest.substr(0, end);
-        if (end != Text::npos) rest.remove_prefix(end + 1);
-    }
-    return values;
-}
-
-template<typename T>
-std::optional<T> number(Text const field) {
-    if (field.empty()) return std::nullopt;
-    T value{};
-    auto const end = field.data() + field.size();
-    auto const parsed = std::from_chars(field.data(), end, value);
-    if (parsed.ec != std::errc{} or parsed.ptr != end) return std::nullopt;
-    return value;
-}
-
-bool alphanumeric(char const c) {
-    return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9');
-}
-
-bool identifierChar(char const c) { return alphanumeric(c) or c == '_'; }
-
-bool symbolName(Text const name) {
-    return name.starts_with("CONFIG_") and name.size() > 7
-           and std::ranges::all_of(name.substr(7), identifierChar);
-}
 
 bool moduleName(Text const name) {
     if (name == "-") return true;
@@ -88,12 +32,6 @@ bool cleanPath(Text path, Text const suffix) {
     return false;
 }
 
-bool cleanText(Text const text) {
-    return std::ranges::none_of(text, [](unsigned char const c) {
-        return (c < 32 and c != '\n' and c != '\t') or c == 127;
-    });
-}
-
 std::optional<Text> parseCampaignId(Text const line) {
     if (line.size() != 65 or not line.ends_with('\n')) return std::nullopt;
     auto const id = line.substr(0, line.size() - 1);
@@ -101,40 +39,6 @@ std::optional<Text> parseCampaignId(Text const line) {
             return (c >= '0' and c <= '9') or (c >= 'a' and c <= 'f');
         })) return std::nullopt;
     return id;
-}
-
-Setting setting(Text const value) {
-    if (value == "y") return Setting::yes;
-    if (value == "m") return Setting::module;
-    if (value == "n") return Setting::no;
-    return Setting::other;
-}
-
-Result<Baseline> parseBaseline(Text const text) {
-    if (not cleanText(text)) return std::unexpected{"control character in baseline"};
-    Baseline parsed{.lines = {}, .entries = {}, .trailingNewline = text.ends_with('\n')};
-    auto lines = Lines{text};
-    while (auto const row = lines.next()) {
-        auto const index = parsed.lines.size();
-        parsed.lines.emplace_back(*row);
-        if (row->empty()) continue;
-        auto name = Text{};
-        auto value = Setting::no;
-        if (row->starts_with('#')) {
-            constexpr Text suffix{" is not set"};
-            if (not row->starts_with("# CONFIG_") or not row->ends_with(suffix)) continue;
-            name = row->substr(2, row->size() - 2 - suffix.size());
-        } else {
-            auto const eq = row->find('=');
-            if (eq == Text::npos) return lines.error("invalid Kconfig assignment");
-            name = row->substr(0, eq);
-            value = setting(row->substr(eq + 1));
-        }
-        if (not symbolName(name)) return lines.error("invalid Kconfig symbol");
-        if (not parsed.entries.emplace(name, Baseline::Entry{index, value}).second)
-            return lines.error("duplicate Kconfig symbol");
-    }
-    return parsed;
 }
 
 std::optional<Policy> policy(Text const value) {
@@ -316,39 +220,7 @@ Result<void> addCoverage(std::vector<Unit> &units, Text const text) {
     return {};
 }
 
-std::optional<bool> bit(Text const value) {
-    if (value == "0") return false;
-    if (value == "1") return true;
-    return std::nullopt;
-}
-
-Text configValue(Baseline const &config, std::string const &name) {
-    auto const it = config.entries.find(name);
-    if (it == config.entries.end()) return "n";
-    if (it->second.value != Setting::other) return settingText(it->second.value);
-    auto const line = Text{config.lines[it->second.line]};
-    return line.substr(line.find('=') + 1);
-}
-
 } // namespace
-
-Result<void> compareConfigValues(Text const requested, Text const effective) {
-    auto const want = parseBaseline(requested), got = parseBaseline(effective);
-    if (not want) return std::unexpected{"requested.config: " + want.error()};
-    if (not got) return std::unexpected{"normalized .config: " + got.error()};
-    std::string first;
-    std::size_t differences{};
-    auto compare = [&](std::string const &name) {
-        auto const before = configValue(*want, name), after = configValue(*got, name);
-        if (before != after and ++differences == 1)
-            first = name + ": " + std::string{before} + " -> " + std::string{after};
-    };
-    for (auto const &[name, _] : want->entries) compare(name);
-    for (auto const &[name, _] : got->entries) if (not want->entries.contains(name)) compare(name);
-    if (differences > 1) first += " (+" + std::to_string(differences - 1) + " more)";
-    if (differences) return std::unexpected{std::move(first)};
-    return {};
-}
 
 Result<Opinions> parseOpinions(Text const text) {
     Opinions opinions;
@@ -379,7 +251,7 @@ Result<Opinions> parseOpinions(Text const text) {
 Result<Campaign> parseCampaign(CampaignText const &inputs) {
     auto const id = parseCampaignId(inputs.id);
     if (not id) return std::unexpected{"campaign.id: expected 64 lowercase hexadecimal digits and LF"};
-    auto baseline = parseBaseline(inputs.baseline);
+    auto baseline = parseConfig(inputs.baseline);
     if (not baseline) return std::unexpected{"baseline.config: " + baseline.error()};
     if (baseline->entries.empty()) return std::unexpected{"baseline.config: no Kconfig entries"};
     auto campaign = Campaign{.id = std::string{*id}, .baseline = std::move(*baseline), .units = {}, .owners = {}};

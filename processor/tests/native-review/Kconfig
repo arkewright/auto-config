@@ -1,0 +1,13 @@
+mainmenu "Post-olddefconfig review fixture"
+
+config WIDE
+	bool "Use wide windows"
+
+config WINDOW_SIZE
+	int
+	default 16 if WIDE
+	default 4
+
+config ROOT_READER
+	bool "Boot reader"
+	depends on WINDOW_SIZE >= 16

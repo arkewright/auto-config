@@ -1,4 +1,5 @@
 #include "Boundary.h"
+#include "NativeReview.h"
 
 #include <unistd.h>
 
@@ -10,6 +11,8 @@ using Path = std::filesystem::path;
 constexpr std::string_view kUsage{
     "kcfg-plan CAMPAIGN_DIR TRACE OUTPUT_NEW_DIR [--also TRACE]... [--graph FILE] [--force FILE] [--batch]\n"
     "          [--check-normalization] [--kbuild MAKE_ARG...]\n"
+    "kcfg-plan --review PLAN SUBMITTED_CONFIG EFFECTIVE_CONFIG NEW_REQUEST --graph GRAPH\n"
+    "Review exits with 0 to build, 2 to close, or 3 to rerun olddefconfig; writes NEW_REQUEST only for staged edits.\n"
     "Default: open the editor; --batch analyzes and applies without using editor settings or drafts.\n"
     "--check-normalization compares a temporary olddefconfig before Apply (default: off).\n"
     "--kbuild supplies make arguments for that check, e.g. --kbuild -C /src/linux ARCH=riscv LLVM=1.\n"
@@ -94,14 +97,30 @@ kcfg::Result<int> run(Arguments const &args) {
     return 0;
 }
 
+kcfg::Result<int> dispatch(std::span<char const *const> args) {
+    if (args.size() > 1 and std::string_view{args[1]} == "--review") {
+        if (args.size() != 8 or std::string_view{args[6]} != "--graph") return std::unexpected{std::string{kUsage}};
+        if (not ::isatty(STDIN_FILENO) or not ::isatty(STDOUT_FILENO))
+            return std::unexpected{"native review requires an interactive terminal; use ./kcfg --build-kernel candidate to build directly"};
+        kcfg::ReviewFiles files{.plan = args[2], .submitted = args[3], .effective = args[4], .next = args[5], .graph = args[7]};
+        auto review = kcfg::readNativeReview(files);
+        if (not review) return std::unexpected{review.error()};
+        auto const action = kcfg::showNativeReview(**review);
+        if (action == kcfg::ReviewAction::close) return 2;
+        if (auto ok = kcfg::writeReviewRequest(files.next, **review); not ok) return std::unexpected{ok.error()};
+        return action == kcfg::ReviewAction::build ? 0 : 3;
+    }
+    auto const parsed = arguments(args);
+    if (not parsed) return std::unexpected{parsed.error()};
+    return run(*parsed);
+}
+
 } // namespace
 
 int main(int const argc, char **const argv) {
     try {
         if (argc == 2 and std::string_view{argv[1]} == "--help") { std::cout << kUsage << '\n'; return 0; }
-        auto const args = arguments({argv, static_cast<std::size_t>(argc)});
-        if (not args) { std::cerr << args.error() << '\n'; return 1; }
-        auto const result = run(*args);
+        auto const result = dispatch({argv, static_cast<std::size_t>(argc)});
         if (not result) { std::cerr << "kcfg-plan: " << result.error() << '\n'; return 1; }
         return *result;
     } catch (std::exception const &e) {

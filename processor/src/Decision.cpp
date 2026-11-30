@@ -1,3 +1,4 @@
+#include "ConfigFile.h"
 #include "Decisions.h"
 
 #include <set>
@@ -44,9 +45,9 @@ Proposal automaticChoice(Row const &row, bool const modulesEnabled, Switch const
 }
 
 Bundle materialize(Campaign const &campaign, std::span<Row const> const rows) {
-    auto lines = campaign.baseline.lines;
+    Opinions edits;
     std::ostringstream changes, overrides, report, modules;
-    report << "symbol\tbefore\trequested\tboot\tworkload\tinit\tcovered_units\ttotal_units\treason\n";
+    report << kReportHeader << '\n';
     std::set<std::string> late;
     for (auto const &row : rows) {
         bool const manual = row.authority == Authority::manual;
@@ -57,24 +58,15 @@ Bundle materialize(Campaign const &campaign, std::span<Row const> const rows) {
         if (changed) changes << row.symbol << '\t' << old << '\t' << value << '\n';
         if (explicitValue)
             overrides << row.symbol << '\t' << value << '\t' << (manual ? "manual" : "forced") << '\n';
-        auto const entry = campaign.baseline.entries.find(row.symbol);
-        if (changed or (explicitValue and entry == campaign.baseline.entries.end())) {
-            auto line = row.current == Setting::no ? "# " + row.symbol + " is not set" : row.symbol + "=" + std::string{value};
-            if (entry == campaign.baseline.entries.end()) lines.push_back(std::move(line));
-            else lines[entry->second.line] = std::move(line);
-        }
+        if (changed or (explicitValue and not campaign.baseline.entries.contains(row.symbol)))
+            edits.emplace(row.symbol, row.current);
         if (row.late) late.insert(row.module);
         auto const &e = row.evidence;
         report << row.symbol << '\t' << old << '\t' << value << '\t' << e.hits.boot << '\t' << e.hits.workload
                << '\t' << e.hits.init << '\t' << e.covered << '\t' << e.total << '\t' << row.reason << '\n';
     }
-    std::string config;
-    for (std::size_t i{}; i < lines.size(); ++i) {
-        config += lines[i];
-        if (i + 1 < lines.size() or campaign.baseline.trailingNewline) config += '\n';
-    }
     for (auto const &module : late) modules << module << '\n';
-    return {.identity = campaign.id + '\n', .config = std::move(config), .changes = std::move(changes).str(),
+    return {.identity = campaign.id + '\n', .config = renderConfig(campaign.baseline, edits), .changes = std::move(changes).str(),
             .lateModules = std::move(modules).str(), .report = std::move(report).str(), .overrides = std::move(overrides).str()};
 }
 

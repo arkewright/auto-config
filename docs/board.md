@@ -76,11 +76,13 @@ mkdir ~/capture-01 && cd ~/capture-01
 ```bash
 scp ubuntu@board:~/capture-01/trace.tsv build/board/trace.tsv
 ./kcfg --plan
-./kcfg --build-kernel candidate
+./kcfg --review
 scp build/board/packages/kernel-candidate.tar.gz ubuntu@board:~/
 ```
 
-第二条命令进入编辑器。按 `a` 分析，按 `d` 只看差异，按 `A` 应用后再构建候选。`build/board/plan/report.tsv` 记录保留和修改的理由；`build/board/candidate/.config` 是候选构建实际采用的配置。
+在 `--plan` 中按 `a` 分析，按 `A` 保存方案。`--review` 打开另一界面，优先列出启动或负载命中但被 `olddefconfig` 关闭或改为模块的选项。用 `/` 查找依赖项，修改后按 `R` 再复核；按 `B` 构建候选并打包，可以保留未处理的差异。跳过交互复核时，直接运行 `./kcfg --build-kernel candidate`。
+
+`build/board/plan/report.tsv` 保留最初的分析理由，`build/board/candidate/.config` 是候选构建实际采用的配置。
 
 ## 板端：回放同一负载
 

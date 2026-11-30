@@ -20,9 +20,10 @@ if(NOT TARGET ftxui::component)
   endif()
 endif()
 
-add_library(kcfg_plan_core OBJECT src/Inputs.cpp src/Graph.cpp src/Decision.cpp src/Session.cpp)
+add_library(kcfg_plan_core OBJECT src/ConfigFile.cpp src/Inputs.cpp src/Graph.cpp src/Decision.cpp src/Session.cpp
+  src/NativeReview.cpp)
 target_include_directories(kcfg_plan_core PUBLIC include)
-add_library(kcfg_review OBJECT src/Review.cpp src/ReviewView.cpp src/HitMap.cpp)
+add_library(kcfg_review OBJECT src/Review.cpp src/ReviewView.cpp src/HitMap.cpp src/NativeReviewView.cpp)
 target_link_libraries(kcfg_review PUBLIC kcfg_plan_core ftxui::component)
 add_executable(kcfg-plan src/main.cpp src/Storage.cpp)
 target_link_libraries(kcfg-plan PRIVATE kcfg_plan_core kcfg_review)
@@ -38,6 +39,10 @@ if(BUILD_TESTING)
   add_executable(kcfg-session-test tests/session.cpp)
   target_link_libraries(kcfg-session-test PRIVATE kcfg_plan_core)
   add_test(NAME kcfg-session COMMAND kcfg-session-test)
+  add_executable(kcfg-native-review-test tests/native_review.cpp)
+  target_include_directories(kcfg-native-review-test PRIVATE src)
+  target_link_libraries(kcfg-native-review-test PRIVATE kcfg_plan_core)
+  add_test(NAME kcfg-native-review COMMAND kcfg-native-review-test)
   add_executable(kcfg-review-test tests/review.cpp)
   target_include_directories(kcfg-review-test PRIVATE src)
   target_link_libraries(kcfg-review-test PRIVATE kcfg_plan_core kcfg_review)
@@ -53,6 +58,12 @@ if(BUILD_TESTING)
   if(TMUX_EXECUTABLE)
     add_test(NAME kcfg-editor-terminal COMMAND "${Python3_EXECUTABLE}" -I
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract.py" "$<TARGET_FILE:kcfg-plan>" --tmux
-      Contract.test_editor_in_terminal Contract.test_mouse_in_terminal Contract.test_shortcut_hints_in_terminal)
+      Contract.test_editor_in_terminal Contract.test_mouse_in_terminal Contract.test_shortcut_hints_in_terminal
+      Contract.test_native_review_in_terminal)
+    if(KCFG_NATIVE_CONF)
+      add_test(NAME kcfg-native-review-workflow COMMAND "${CMAKE_COMMAND}" -E env "KCFG_NATIVE_CONF=${KCFG_NATIVE_CONF}"
+        "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract.py" "$<TARGET_FILE:kcfg-plan>"
+        --tmux Contract.test_native_review_workflow)
+    endif()
   endif()
 endif()

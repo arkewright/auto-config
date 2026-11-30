@@ -1,4 +1,5 @@
 #include "Boundary.h"
+#include "NativeReview.h"
 
 #include <fcntl.h>
 #include <linux/fs.h>
@@ -171,6 +172,32 @@ Result<std::unique_ptr<DependencyGraph>> readGraph(fs::path const &path) {
     auto graph = parseGraph(*bytes);
     if (not graph) return std::unexpected{path.string() + ": " + graph.error()};
     return graph;
+}
+
+Result<std::unique_ptr<NativeReview>> readNativeReview(ReviewFiles const &files) {
+    auto const analysis = readFile(files.plan / "requested.config", 32 * kMiB);
+    if (not analysis) return std::unexpected{analysis.error()};
+    auto const submitted = readFile(files.submitted, 32 * kMiB);
+    if (not submitted) return std::unexpected{submitted.error()};
+    auto const effective = readFile(files.effective, 32 * kMiB);
+    if (not effective) return std::unexpected{effective.error()};
+    auto const report = readFile(files.plan / "report.tsv", 64 * kMiB);
+    if (not report) return std::unexpected{report.error()};
+    auto const overrides = readFile(files.plan / "overrides.tsv", 4 * kMiB);
+    if (not overrides) return std::unexpected{overrides.error()};
+    auto const graph = readGraph(files.graph);
+    if (not graph) return std::unexpected{graph.error()};
+    return openNativeReview({.analysis = *analysis, .submitted = *submitted, .effective = *effective,
+                             .report = *report, .overrides = *overrides}, **graph);
+}
+
+Result<void> writeReviewRequest(fs::path const &next, NativeReview const &review) {
+    if (not review.pendingCount()) return {};
+    std::ofstream output{next, std::ios::binary | std::ios::noreplace};
+    output << review.nextRequest();
+    output.close();
+    if (not output) return std::unexpected{next.string() + ": could not write new review request"};
+    return {};
 }
 
 Result<Opinions> readOpinions(fs::path const &path) {

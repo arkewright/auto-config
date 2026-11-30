@@ -77,8 +77,7 @@ class PackageTests(unittest.TestCase):
             (boot / "dts/vendor/overlay.dtbo").write_text("overlay\n")
         (self.work / "profile/driver").mkdir()
         (self.work / "profile/driver/kcfg_collect.ko").write_text("collector\n")
-        (self.work / "plan").mkdir()
-        (self.work / "plan/modules-load.late").write_text("configs\n")
+        (self.work / "candidate/modules-load.late").write_text("configs\n")
 
     def command(self, name, script):
         path = self.bin / name

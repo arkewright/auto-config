@@ -3,9 +3,11 @@
 import concurrent.futures
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import unicodedata
@@ -73,9 +75,9 @@ class Terminal:
     def run(self, *args, check=True):
         return subprocess.run([*self.tmux, *args], check=check, timeout=5, capture_output=True, text=True)
 
-    def launch(self):
+    def launch(self, title="Kernel configuration editor"):
         self.run("new-session", "-d", "-s", "review", "-x", "110", "-y", "32", *self.program)
-        self.shown("Kernel configuration editor")
+        self.shown(title)
 
     def screen(self):
         return self.run("capture-pane", "-p", "-t", "review", check=False)
@@ -635,6 +637,94 @@ class Contract(unittest.TestCase):
     @unittest.skipUnless(
         INTERACTIVE and shutil.which("tmux"), "run with --tmux for PTY interaction"
     )
+    def test_native_review_in_terminal(self):
+        self.trace.write_text(trace_for(CAMPAIGN_ID, HITS | {1: "1\t0\t1"}))
+        self.ok("--force", self.force("CONFIG_IDLE=y\n"))
+        original = {p.name: p.read_bytes() for p in self.output.iterdir()}
+        self.assertNotIn("CONFIG_USED", self.result("changes.tsv"))
+        request = self.output / "requested.config"
+        effective = self.root / "effective config"
+        effective.write_text(request.read_text().replace("CONFIG_USED=y\n", "").replace("CONFIG_IDLE=y", "CONFIG_IDLE=n"))
+        next_request = self.root / "next config"
+        rc = self.root / "review status"
+        ui = Terminal(self)
+
+        def open_pass(submitted=request):
+            rc.unlink(missing_ok=True)
+            # The PTY drives the shipped CLI. Preserve its choice after tmux releases the pane.
+            ui.program = ["sh", "-c", 'out=$1; shift; "$@"; printf "%s\\n" "$?" > "$out"', "review", rc,
+                          PROGRAM, "--review", self.output, submitted, effective, next_request,
+                          "--graph", self.campaign / "dependencies.tsv"]
+            ui.launch("Native configuration review")
+
+        def closed(code):
+            ui.wait(lambda: ui.screen().returncode != 0)
+            self.assertEqual(rc.read_text().strip(), str(code))
+
+        open_pass()
+        ui.shown("2 differences")
+        ui.click("CONFIG_USED")
+        ui.shown("boot=1  workload=1  init=1")
+        ui.shown("coverage 2/2")
+        ui.shown("Analysis: y   Submitted: y   Effective: n   Next request: y")
+        ui.send("y")
+        ui.shown("Already requested y")
+        ui.click("CONFIG_IDLE")
+        ui.shown("Value locked by forced opinion")
+        ui.send("n")
+        ui.shown("0 staged")
+        ui.click("Find")  # A graph-declared switch omitted from both configurations is still editable.
+        ui.send("absent", "Enter")
+        ui.shown("CONFIG_ABSENT")
+        ui.click("Built-in")
+        ui.shown("1 staged")
+        ui.click("olddefconfig")
+        closed(3)
+        submitted = self.root / "second request"
+        next_request.rename(submitted)
+        self.assertIn("CONFIG_ABSENT=y", submitted.read_text().splitlines())
+        self.assertIn("CONFIG_IDLE=y", submitted.read_text().splitlines())
+        self.assertIn("CONFIG_USED=y", submitted.read_text().splitlines())
+
+        # The new pass still compares to the first analysis; an unresolved observation permits Build.
+        effective.write_text(submitted.read_text().replace("CONFIG_USED=y\n", ""))
+        open_pass(submitted)
+        ui.shown("CONFIG_USED")
+        ui.resize(32, 12)
+        ui.click("CONFIG_USED")
+        ui.click("Details")
+        ui.shown("Analysis: y")
+        ui.shown("Effective: n")
+        ui.shown("Next request: y")
+        ui.click("Back")
+        ui.click_at(ui.cell(r"\[B Build\]"))
+        closed(0)
+        self.assertFalse(next_request.exists())
+
+        effective.write_bytes(request.read_bytes())
+        open_pass()
+        ui.shown("No differences to review")
+        ui.send("/unrelated", "Enter", "n")
+        ui.shown("1 staged")
+        ui.send("u")
+        ui.shown("0 staged")
+        ui.send("n", "q")
+        ui.shown("Discard staged review edits?")
+        ui.click("Keep editing")
+        ui.shown("1 staged")
+        ui.send("q", "y")
+        closed(2)
+        self.assertFalse(next_request.exists())
+
+        open_pass()
+        ui.send("/unrelated", "Enter", "n", "B")
+        closed(0)
+        self.assertIn("# CONFIG_UNRELATED is not set", next_request.read_text().splitlines())
+        self.assertEqual({p.name: p.read_bytes() for p in self.output.iterdir()}, original)
+
+    @unittest.skipUnless(
+        INTERACTIVE and shutil.which("tmux"), "run with --tmux for PTY interaction"
+    )
     def test_shortcut_hints_in_terminal(self):
         ui = Terminal(self)
         ui.launch()
@@ -794,6 +884,76 @@ class Contract(unittest.TestCase):
         self.assertEqual(self.result("overrides.tsv"), "CONFIG_IDLE\ty\tforced\nCONFIG_UNRELATED\tn\tmanual\n"
                          "CONFIG_USED\tm\tmanual\n")
         self.assertEqual(self.result("modules-load.late"), "already\nlate-io\n")
+
+    @unittest.skipUnless(INTERACTIVE and os.environ.get("KCFG_NATIVE_CONF"), "requires native conf and a terminal")
+    def test_native_review_workflow(self):
+        fixture = Path(__file__).resolve().parent / "native-review"
+        host = fixture.parents[2] / "kcfg"
+        work = self.root / "board"
+        campaign = work / "profile/campaign"
+        campaign.mkdir(parents=True)
+        (campaign / "campaign.id").write_text(CAMPAIGN_ID + "\n")
+        (campaign / "build.json").write_text('{"arch":"x86_64"}\n')
+        (campaign / "scope.tsv").write_text("1\tCONFIG_WIDE\t-\tdrop\twindow.c\n2\tCONFIG_ROOT_READER\t-\tdrop\troot.c\n")
+        (campaign / "coverage.tsv").write_text("1\t1\n2\t1\n")
+        (work / "trace.tsv").write_text(f"KCFG-TRACE\t1\t{CAMPAIGN_ID}\n1\t0\t0\t0\n2\t1\t0\t0\nEND\t2\n")
+        native = os.environ["KCFG_NATIVE_CONF"]
+        baseline = campaign / "baseline.config"
+        baseline.write_text("CONFIG_WIDE=y\nCONFIG_ROOT_READER=y\n")
+        subprocess.run([native, "--olddefconfig", fixture / "Kconfig"], cwd=self.root,
+                       env=os.environ | {"KCONFIG_CONFIG": str(baseline)}, capture_output=True, check=True)
+        tool = self.root / "host/processor/kcfg-plan"
+        tool.parent.mkdir(parents=True)
+        tool.symlink_to(PROGRAM)
+        settings = self.root / "board.env"
+        settings.write_text('source "$ROOT/.env.example"\n' + f'WORK={shlex.quote(str(work))}\n'
+                            'TRACE="$WORK/trace.tsv"\nPACKAGE_DIR="$WORK/packages"\n'
+                            f'LINUX_SRC={shlex.quote(str(fixture))}\nHOST_BUILD={shlex.quote(str(tool.parents[1]))}\n'
+                            f'KBUILD_ARGS=({shlex.quote("CONF=" + native)})\nKERNEL_CC=cc\nKERNEL_TARGETS=(bzImage)\n')
+        cli = [host, "--env", settings]
+        analysis = subprocess.run([*cli, "--plan", "--batch"], check=False, capture_output=True, text=True)
+        self.assertEqual(analysis.returncode, 0, analysis.stderr)
+        plan = work / "plan"
+        original = {p.name: p.read_bytes() for p in plan.iterdir()}
+        self.assertEqual(original["changes.tsv"], b"CONFIG_WIDE\ty\tn\n")
+        self.assertIn(b"CONFIG_ROOT_READER\ty\ty\t1\t0\t0\t1\t1\tused before workload", original["report.tsv"])
+
+        ui = Terminal(self)
+        status, errors = self.root / "status", self.root / "errors"
+        ui.program = ["sh", "-c", 's=$1; e=$2; shift 2; "$@" 2>"$e"; printf "%s\\n" "$?" > "$s"',
+                      "review", status, errors, *cli, "--review"]
+        ui.launch("Native configuration review")
+        ui.shown("CONFIG_ROOT_READER")
+        ui.shown("olddefconfig changed the request")
+        ui.shown("Analysis: y   Submitted: y   Effective: n")
+        ui.shown("boot=1  workload=0  init=0")
+        current = plan / "review/current"
+        first = current.resolve()
+        self.assertIn("CONFIG_WINDOW_SIZE=4", (first / "effective.config").read_text())
+
+        def build_snapshot():
+            expected = (current / "effective.config").read_bytes()
+            ui.send("B")
+            ui.wait(lambda: ui.screen().returncode != 0)
+            self.assertEqual(status.read_text().strip(), "0", errors.read_text())
+            self.assertEqual((work / "candidate/.config").read_bytes(), expected)
+            with tarfile.open(work / "packages/kernel-candidate.tar.gz") as archive:
+                for name in ("config", "vmlinuz"):
+                    self.assertEqual(archive.extractfile(f"kernel-candidate/boot/{name}-1.0-kcfg-candidate").read(), expected)
+
+        build_snapshot()  # The native result can be built with a boot-used option missing.
+        (work / "candidate").rename(work / "first-candidate")
+        ui.launch("Native configuration review")
+        ui.send("/wide", "Enter", "y", "R")
+        ui.wait(lambda: current.resolve() != first, "next native pass")
+        ui.shown("1 difference")  # WIDE now differs from the analysis; the boot reader is restored.
+        ui.shown("Review edit took effect")
+        ui.send("/root_reader", "Enter")
+        ui.shown("Analysis: y   Submitted: y   Effective: y")
+        ui.shown("boot=1  workload=0  init=0")
+        self.assertIn("CONFIG_WINDOW_SIZE=16", (current / "effective.config").read_text())
+        build_snapshot()
+        self.assertEqual({name: (plan / name).read_bytes() for name in original}, original)
 
 
 if __name__ == "__main__":

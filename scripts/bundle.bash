@@ -32,7 +32,7 @@ package_kernel() (
         esac
     done
     if [[ $role == candidate ]]; then
-        install -m 0644 -- "$WORK/plan/modules-load.late" "$stage/modules-load.late"
+        install -m 0644 -- "$WORK/candidate/modules-load.late" "$stage/modules-load.late"
     fi
 
     mv -T -- "$stage" "$tmp/$name"

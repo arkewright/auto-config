@@ -67,6 +67,8 @@ struct Evidence {
 
 using Opinions = std::map<std::string, Setting>;
 
+inline constexpr std::string_view kReportHeader{"symbol\tbefore\trequested\tboot\tworkload\tinit\tcovered_units\ttotal_units\treason"};
+
 struct Bundle {
     std::string identity;
     std::string config;

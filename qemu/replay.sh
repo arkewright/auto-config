@@ -75,7 +75,8 @@ rg -Fxq configs "$output/plan/modules-load.late"
 stage="$output/fixture/modules"
 release=$(<"$output/candidate/kernel/include/config/kernel.release")
 mkdir -- "$stage"
-tar -xf "$output/packages/kernel-candidate.tar.gz" -C "$stage" --strip-components=1 kernel-candidate/lib/modules
+tar -xf "$output/packages/kernel-candidate.tar.gz" -C "$stage" --strip-components=1 \
+    kernel-candidate/lib/modules kernel-candidate/modules-load.late
 depmod -b "$stage" "$release"
 late=() control=()
 declare -A added=()
@@ -90,7 +91,7 @@ while IFS= read -r module; do
             if [[ ${file##*/} != configs.ko ]]; then control+=(--late-module "$file"); fi
         fi
     done <<< "$paths"
-done < "$output/plan/modules-load.late"
+done < "$stage/modules-load.late"
 boot candidate candidate "${late[@]}"
 status=0
 boot candidate without-module "${control[@]}" || status=$?

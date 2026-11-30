@@ -17,6 +17,13 @@ Result<void> loadDraft(std::filesystem::path const &path, Session &session);
 Result<void> saveDraft(std::filesystem::path const &path, Session &session);
 Result<void> publishNew(std::filesystem::path const &destination, Bundle const &bundle);
 
+struct NativeReview;
+struct ReviewFiles {
+    std::filesystem::path plan, submitted, effective, next, graph;
+};
+Result<std::unique_ptr<NativeReview>> readNativeReview(ReviewFiles const &files);
+Result<void> writeReviewRequest(std::filesystem::path const &next, NativeReview const &review);
+
 struct EditorSettings {
     bool checkNormalization{};
     bool animations{true};

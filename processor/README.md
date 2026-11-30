@@ -44,6 +44,18 @@ CONFIG_E1000E=n
 
 开关即时保存在 `$WORK/plan.settings`，与草稿分开。批处理只在显式运行 `./kcfg --plan --batch --check-normalization` 时检查。直接运行 `kcfg-plan` 并开启检查时，在命令末尾用 `--kbuild` 传入对应源码和工具链的 make 参数，例如 `--kbuild -C /src/linux ARCH=riscv LLVM=1`。
 
+## 应用后复核实际配置
+
+保存方案后运行 `./kcfg --review`。首次运行先对已保存的请求执行候选架构的 `olddefconfig`，再打开独立复核界面。优先显示分析要求保留、且有启动或负载命中，但实际被关闭或从内建变为模块的选项。选项在分析时即使没有改动，只要实际值不同也会列出。
+
+列表并排显示原始分析值和实际值。选中一行，可在详情中对照最近提交的请求与下一轮的暂存值，并查看启动、负载、同步初始化命中以及覆盖数和分析理由。省略的开关按 `n` 显示，消失的整数和字符串标为 `absent`。数值和字符串只读；强制意见始终锁定请求值，实际偏差仍然可见。
+
+- 按 `d` 切换差异和全部选项，按 `/` 搜索全部选项，包括没有差异的依赖项。用 `j`、`k` 或方向键选行，按 `i` 查看详情。按 `y`、`m`、`n` 暂存取值，按 `u` 撤回该行暂存的修改。
+- 按 `R` 把修改叠加到最近提交的请求，再运行 `olddefconfig` 并刷新复核。例如，驱动请求仍是 `y` 但实际已关闭时，可以只恢复它所需的开关，然后查看驱动是否重新生效。
+- 按 `B` 按当前实际配置编译并打包。有暂存修改时先运行一次 `olddefconfig` 再编译，无需处理完所有差异。按 `q` 退出不构建；下次打开时继续查看最近一次成功的结果。
+
+各轮的请求和实际配置保存在 `$WORK/plan/review/`，`current` 指向最近成功的一轮。原始 `requested.config` 和 `report.tsv` 保持不变。
+
 ## 分析依据
 
 - `profile/campaign/baseline.config` 是采集配置。`scope.tsv` 把对象编号映射到实际源码和所属选项；一个对象可为多个选项提供命中。`coverage.tsv` 给出每个对象的有效插入点数。未观测或覆盖不全的选项保持原值；构建归属不全的原因见 `coverage-gaps.tsv`。
@@ -53,4 +65,4 @@ CONFIG_E1000E=n
 
 ## 应用结果
 
-`requested.config` 是完整的候选配置请求。`changes.tsv` 列出原值和请求值，`overrides.tsv` 记录所有手动和强制决定，`report.tsv` 解释证据和理由，`modules-load.late` 每行一个待延迟加载的模块。候选构建从 `requested.config` 出发，按原生 `olddefconfig` 生成的实际配置编译内核，部署包中的 `boot/config-<release>` 保存这份实际配置。重新启动候选并回放负载，可检验此配置是否适合该板。
+`requested.config` 是完整的候选配置请求。`changes.tsv` 列出原值和请求值，`overrides.tsv` 记录所有手动和强制决定，`report.tsv` 解释证据和理由，`modules-load.late` 每行一个待延迟加载的模块。直接构建候选时，有复核结果就使用最近成功的实际配置，否则先对 `requested.config` 运行 `olddefconfig`。部署包中的 `boot/config-<release>` 保存实际编译配置，包内延迟加载清单只保留计划中仍编译为模块的条目。重新启动候选并回放负载，可检验此配置是否适合该板。

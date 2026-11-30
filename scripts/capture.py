@@ -225,6 +225,19 @@ def validate_plan(args):
         raise ValueError("invalid deferred-module list")
 
 
+def effective_late(args):
+    late = (args.plan / "modules-load.late").read_text().splitlines()
+    if not late:
+        return
+    values = config_values(args.config)
+    if values.get("CONFIG_MODULES") == "y":
+        scope = read_scope(args.campaign / "scope.tsv")
+        modular = {group.module for symbol, group in scope.groups.items() if values.get(symbol) == "m"}
+        for name in late:
+            if name in modular:
+                print(name)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
@@ -247,8 +260,12 @@ def main():
     review = sub.add_parser("validate-plan", parents=[common])
     review.add_argument("--plan", required=True, type=Path)
     review.add_argument("--arch", required=True)
+    late = sub.add_parser("effective-late")
+    late.add_argument("--campaign", required=True, type=Path)
+    late.add_argument("--plan", required=True, type=Path)
+    late.add_argument("--config", required=True, type=Path)
     args = parser.parse_args()
-    {"prepare": prepare, "coverage": coverage, "validate-plan": validate_plan}[args.action](args)
+    {"prepare": prepare, "coverage": coverage, "validate-plan": validate_plan, "effective-late": effective_late}[args.action](args)
 
 
 if __name__ == "__main__":
