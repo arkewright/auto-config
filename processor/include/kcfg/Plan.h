@@ -26,10 +26,15 @@ struct Baseline {
     bool trailingNewline{};
 };
 
-struct Unit {
-    std::string symbol;
+struct ScopeOwner {
     std::string module;
-    Policy policy;
+    std::optional<Policy> policy;
+    bool incomplete{};
+};
+
+struct Unit {
+    std::vector<std::string> owners;
+    bool observable{true};
     bool covered{};
 };
 
@@ -43,6 +48,7 @@ struct Campaign {
     std::string id;
     Baseline baseline;
     std::vector<Unit> units; // Indexed by wire ID minus one.
+    std::map<std::string, ScopeOwner> owners;
 };
 
 struct CampaignText {
@@ -56,6 +62,7 @@ struct Evidence {
     Hits hits;
     std::size_t covered{};
     std::size_t total{};
+    bool incomplete{};
 };
 
 using Opinions = std::map<std::string, Setting>;

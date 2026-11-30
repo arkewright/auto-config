@@ -8,7 +8,7 @@
 |---|---|
 | `./kcfg --init-deps` | 按配置下载缺少的 Linux、FTXUI 和需自建的 LLVM 源码。已有源码直接复用。 |
 | `./kcfg --build-tools` | 按 `LLVM_MODE` 复用或构建 LLVM、Clang 和 LLD，再构建主机插件与配置处理器。 |
-| `./kcfg --build-kernel` | 默认构建 `profile`：生成配置、插桩、编译镜像和采集驱动，并写出一个部署包。 |
+| `./kcfg --build-kernel` | 默认构建 `profile`：第一遍确定实际成员，第二遍插桩，生成一个采集部署包。 |
 | `./kcfg --build-kernel baseline` | 使用相同基线设置构建和打包无插桩的对照内核。 |
 | `./kcfg --plan` | 打开原配置与当前配置的对照编辑器。按 `a` 分析，按 `s` 存草稿，按 `A` 应用到 `$WORK/plan/`。 |
 | `./kcfg --plan --batch` | 无终端时直接分析并应用，忽略交互设置和草稿。加 `--check-normalization` 可在应用前比对原生配置值。 |
@@ -69,11 +69,20 @@ FTXUI_DIR=/opt/ftxui/lib/cmake/ftxui
 
 ## 自动发现组件与处理快照
 
-采集构建从 Kbuild 自动发现能直接归属到开关的 C 文件，将编号与归属写入 `$WORK/profile/campaign/scope.tsv`。把它与同一次构建的快照一起保留。归属不明或覆盖不完整的选项保持原值。
+第一遍在 `$WORK/profile/discovery/` 构建无插桩内核和模块。如果同一实验已有配置与构建参数匹配的基线，主机复制其对象目录，再由 Kbuild 增量更新；否则从头构建。第二遍在 `$WORK/profile/kernel/` 按实际成员插桩。第一遍留在主机，第二遍生成部署包。
+
+保留 `$WORK/profile/campaign/` 和同次构建的快照。要查看某个模块为何进入或未进入裁剪建议，按下列顺序查阅：
+
+| 文件 | 回答的问题 |
+|---|---|
+| `membership.tsv` | 哪个开关选择了目标？本次实际编入哪些对象、来自哪些源码、有哪些成员附加条件？ |
+| `scope.tsv`、`coverage.tsv` | 每个编号对应哪个对象和哪些所属选项？该对象有几个有效插入点？ |
+| `coverage-gaps.tsv` | 哪些选项存在归属缺口或两遍之间的差异？插入点为零的对象另见 `coverage.tsv`。 |
+| `$WORK/plan/report.tsv` | 合并快照和依赖后，最终为何建议保留、裁剪或延迟加载？ |
 
 `INVENTORY_POLICY=auto` 是新采集的默认值。启动和负载都未命中时，建议关闭；仅在负载窗口命中且能确定对应的可加载模块时，建议在就绪后加载。`drop` 只建议关闭，`keep` 只观测。三种模式的观测范围相同。
 
-升级后，旧 `.env` 中的手工名单不再限制新采集；原有快照仍按各自清单中记录的策略处理。要使用自动发现的范围和新策略，请在新的 `WORK` 中重新采集。
+旧快照仍配原来的五列清单使用。要观测旧内核没有插桩的组件，请在新的 `WORK` 中构建采集包，再上板运行负载。
 
 `TRACE` 是第一份快照，默认 `$WORK/trace.tsv`。其他启动取得的同构建快照可写成 `EXTRA_TRACES=(/data/second.tsv /data/third.tsv)`。`FORCE_CONFIG` 可指向每行一个 `CONFIG_名称=y/m/n` 赋值的文件。`DEPENDENCY_GRAPH` 可指定同一源码、架构和基线的解析器导出文件；留空时，主机通过 `uv` 运行外部解析器生成依赖图。
 

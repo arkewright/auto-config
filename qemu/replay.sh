@@ -56,13 +56,14 @@ boot baseline baseline
 boot profile profile --module "$output/profile/driver/kcfg_collect.ko"
 check_hits() {
     local id prefix
-    id=$(<"$output/profile/campaign/by-source/$1")
+    id=$(awk -F '\t' -v object="$1" '$1 == "unit" && $3 == object { print $2 }' "$output/profile/campaign/scope.tsv")
+    [[ $id =~ ^[1-9][0-9]*$ ]] || { printf 'No unique scope entry: %s\n' "$1" >&2; return 1; }
     printf -v prefix '%s\t%s\t%s\t' "$id" "$2" "$3"
     rg -q "^${prefix}[01]$" "$output/guests/profile/trace.tsv" || { printf 'Unexpected hits: %s\n' "$1" >&2; return 1; }
 }
-check_hits fs/binfmt_elf.c 1 1
-check_hits kernel/configs.c 0 1
-check_hits fs/nls/nls_cp850.c 0 0
+check_hits fs/binfmt_elf.o 1 1
+check_hits kernel/configs.o 0 1
+check_hits fs/nls/nls_cp850.o 0 0
 "${cli[@]}" --plan --batch
 rg -q '^CONFIG_BINFMT_ELF\ty\ty\t1\t1\t' "$output/plan/report.tsv"
 rg -Fxq $'CONFIG_IKCONFIG\ty\tm' "$output/plan/changes.tsv"

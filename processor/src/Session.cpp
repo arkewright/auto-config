@@ -44,14 +44,20 @@ Result<std::vector<Row>> makeRows(Campaign const &campaign, std::span<Hits const
             row.originalText = line.substr(line.find('=') + 1);
         }
     }
+    for (auto const &[symbol, owner] : campaign.owners) {
+        auto &row = indexed[symbol];
+        row.policy = owner.policy;
+        row.module = owner.module;
+        row.evidence.incomplete = owner.incomplete;
+    }
     for (std::size_t i{}; i < hits.size(); ++i) {
         auto const &unit = campaign.units[i];
-        auto &row = indexed[unit.symbol];
-        row.policy = unit.policy;
-        row.module = unit.module;
-        includeHits(row.evidence.hits, hits[i]);
-        ++row.evidence.total;
-        if (unit.covered) ++row.evidence.covered;
+        for (auto const &symbol : unit.owners) {
+            auto &evidence = indexed.at(symbol).evidence;
+            includeHits(evidence.hits, hits[i]);
+            ++evidence.total;
+            if (unit.covered) ++evidence.covered;
+        }
     }
     std::vector<Row> rows;
     rows.reserve(indexed.size());
@@ -168,14 +174,14 @@ private:
                 row.reason = row.locked ? "locked by forced opinion" : "manual choice";
                 if (row.current == Setting::no and (row.evidence.hits.boot or row.evidence.hits.workload))
                     row.reason += "; overrides recorded use";
-            } else row.reason = row.policy ? "not analyzed" : "outside observation scope";
+            } else row.reason = row.policy or row.evidence.incomplete ? "not analyzed" : "outside observation scope";
             if (row.editable and row.current != Setting::no) values[row.symbol] = row.current;
         }
         if (draft.analyzed) {
             auto const modules = values.find("CONFIG_MODULES");
             bool const enabled = modules != values.end() and modules->second == Setting::yes;
             for (auto &row : table) {
-                if (not row.policy or row.authority != Authority::baseline) continue;
+                if (row.authority != Authority::baseline or (not row.policy and not row.evidence.incomplete)) continue;
                 auto const type = graph.symbols().find(row.symbol);
                 auto const decision = automaticChoice(row, enabled, type == graph.symbols().end() ? Switch{} : type->second);
                 row.reason = decision.reason;

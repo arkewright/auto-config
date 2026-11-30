@@ -13,9 +13,10 @@ source "$replay/replay.env"
 export PATH="$LLVM_PREFIX/bin:$PATH" LD_LIBRARY_PATH="$LLVM_PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 profile="$replay/profile"
 release=$(<"$profile/kernel/include/config/kernel.release")
-# Borrow an uncompiled codepage's slot so only the test module can set its bits.
-id=$(<"$profile/campaign/by-source/fs/nls/nls_cp852.c")
-[[ ! -e $profile/kernel/fs/nls/nls_cp852.o ]]
+# Use the compiled codepage whose slot was idle in the replay's control trace.
+id=$(awk -F '\t' '$1 == "unit" && $3 == "fs/nls/nls_cp850.o" { print $2 }' "$profile/campaign/scope.tsv")
+[[ $id =~ ^[1-9][0-9]*$ ]]
+rg -Fxq "$id"$'\t0\t0\t0' "$replay/guests/profile/trace.tsv"
 mkdir -- "$result"
 host_flags=("HOSTCC=$HOSTCC" "HOSTCXX=$HOSTCXX")
 if [[ -n $SYSROOT ]]; then

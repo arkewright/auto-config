@@ -136,8 +136,42 @@ configure_kernel() {
 
 capture() { "$PYTHON" -I "$ROOT/scripts/capture.py" "$@"; }
 
+# Keep both uninstrumented builds on identical native arguments except for O=.
+discovery_context() {
+    local native=()
+    kbuild_arguments native "$compiler" "$RELEASE_SUFFIX-baseline"
+    printf '%s\0' "${native[@]}" KCONFIG_CONFIG=.config "${KERNEL_TARGETS[@]}"
+}
+
+matches_discovery() {
+    local tree=$1 context=$2 config=$3
+    [[ -d $tree && ! -L $tree && -f $context && ! -L $context && -f $tree/.config && ! -L $tree/.config ]] &&
+        cmp -s -- "$context" <(discovery_context) && cmp -s -- "$tree/.config" "$config"
+}
+
+discover_kernel() {
+    local config="$obj/.config" baseline="$WORK/baseline"
+    local obj=$discovery localversion="$RELEASE_SUFFIX-baseline" context="$discovery/.kcfg-build-context"
+    if [[ -e $obj || -L $obj ]]; then
+        matches_discovery "$obj" "$context" "$config" || fail "move incompatible discovery output at $obj before rebuilding"
+    else
+        mkdir -- "$obj"
+        if [[ -f $baseline/kernel/vmlinux.a && -f $baseline/kernel/modules.order ]] &&
+            matches_discovery "$baseline/kernel" "$baseline/.kcfg-build-context" "$config"; then
+            # Never run incremental make in the user's baseline. Kbuild's thin archive uses relative members.
+            cp -a --reflink=auto -- "$baseline/kernel/." "$obj"
+        else
+            cp -- "$config" "$obj/.config"
+        fi
+        discovery_context > "$context"
+    fi
+    kmake "${KERNEL_TARGETS[@]}"
+    cmp -s -- "$config" "$obj/.config" || fail 'discovery changed the effective kernel configuration'
+}
+
 build_kernel() {
     local role=$1 obj="$WORK/$1/kernel" compiler localversion="$RELEASE_SUFFIX-$1" campaign="$WORK/profile/campaign"
+    local discovery="$WORK/profile/discovery" ar="$LLVM_PREFIX/bin/llvm-ar" context="$WORK/baseline/.kcfg-build-context"
     local id image boot_tree="arch/$ARCH/boot"
     clean_kbuild_environment
     case $ARCH in
@@ -159,23 +193,32 @@ build_kernel() {
     fi
     compiler=$(resolve_kernel_cc) || fail "Clang not found: $KERNEL_CC"
     KERNEL_CC=$compiler
+    if [[ $role == profile && ( -e $campaign || -L $campaign ) ]]; then
+        fail "use a new WORK or move the previous campaign at $campaign before rebuilding"
+    fi
     mkdir -p -- "$WORK/$role"
     mkdir -- "$obj" || fail "use a new WORK or move the previous $WORK/$role before rebuilding"
+    if [[ $role == baseline ]]; then rm -f -- "$context"; fi
     configure_kernel
     if [[ $role == profile ]]; then
+        discover_kernel
         capture prepare --linux "$LINUX_SRC" --cc "$compiler" --plugin "$HOST_BUILD/plugin/kcfg_frontend.so" \
-            --config "$obj/.config" --campaign "$campaign" --default-policy "${INVENTORY_POLICY:-auto}"
+            --config "$obj/.config" --campaign "$campaign" --default-policy "${INVENTORY_POLICY:-auto}" \
+            --discovery "$discovery" --ar "$ar" --obj "$obj"
         id=$(<"$campaign/campaign.id"); localversion+="-${id:0:16}"
         compiler="$campaign/clang"
     fi
     kmake "${KERNEL_TARGETS[@]}"
     if [[ $role == profile ]]; then
+        cmp -s -- "$campaign/baseline.config" "$obj/.config" || fail 'profiling changed the effective kernel configuration'
         kmake "CC=$KERNEL_CC" "M=$ROOT/driver" "MO=$WORK/profile/driver" modules
-        capture coverage --linux "$LINUX_SRC" --nm "$LLVM_PREFIX/bin/llvm-nm" --campaign "$campaign" --obj "$obj" --arch "$ARCH"
+        capture coverage --linux "$LINUX_SRC" --nm "$LLVM_PREFIX/bin/llvm-nm" --ar "$ar" \
+            --campaign "$campaign" --obj "$obj" --arch "$ARCH"
     fi
     source "$ROOT/scripts/bundle.bash"
     package_kernel
     cp -- "$obj/.config" "$WORK/$role/.config"
+    if [[ $role == baseline ]]; then discovery_context > "$context"; fi
 }
 
 export_graph() {

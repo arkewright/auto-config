@@ -38,7 +38,7 @@ ${EDITOR:-vi} .env
 scp build/board/packages/kernel-profile.tar.gz ubuntu@board:~/
 ```
 
-第三条命令完成配置、编译和打包。采集元数据保存在主机的 `build/board/profile/campaign/`。如需一份无插桩的对照内核，在相同设置下另运行 `./kcfg --build-kernel baseline`。
+第三条命令先确定本次构建的实际成员，再编译带探针的采集包。两遍都在主机完成，板上只安装这一个包。采集元数据保存在 `build/board/profile/campaign/`。如需无插桩的对照内核，可先用相同设置运行 `./kcfg --build-kernel baseline`，供第一遍复用。
 
 ## 板端：安装并启动新内核
 

@@ -40,6 +40,16 @@ tests/check-initializer.sh build/replay-01 build/replay-01/init-test
 - **riscv64 交叉构建**：精简配置的基线、采集和候选均已构建并打包。采集包包含 `Image`、设备树和树外控制模块；候选输入使用模拟快照，包中包含延迟模块 `configs.ko`。
 - **板端安装**：在隔离的启动目录和模块目录中运行包内 `deploy.sh`，测试安装路径及创建、更新 initramfs 和更新 GRUB 的调用顺序。实板启动和负载需按[实板教程](board.md)验证。
 
+## Btrfs 复合目标
+
+在同一份 x86_64 客体基线上，用两遍采集构建核对 Btrfs 的实际成员，再从 Ubuntu 客体导出快照：
+
+| 有效配置 | 编入并有有效探针的成员 | 回放结果 |
+|---|---|---|
+| Btrfs 为模块，启用访问控制列表 | `.mod` 中的 62 个对象全部覆盖，含 `acl.o`。 | 读取内核配置的负载未命中 Btrfs；已启用的 `CONFIG_BTRFS_FS_POSIX_ACL` 依赖 Btrfs，处理器保留模块。 |
+| Btrfs 为模块，只关闭访问控制列表 | 61 个对象全部覆盖；仅 `acl.o` 消失，`super.o` 保留。 | 同一负载未命中 Btrfs，处理器建议关闭。候选的实际配置关闭了 Btrfs，启动后通过同一负载。 |
+| Btrfs 内建，关闭访问控制列表 | 从内建归档恢复 61 个成员，全部覆盖。 | 负载读取 Btrfs 支持的校验算法，`fs/btrfs/fs.o` 和 `fs/btrfs/sysfs.o` 都有负载命中。 |
+
 ## 原生 defconfig 下的 SQLite 负载
 
 这组历史测量使用当时的观测清单，基线由 Linux 7.4-rc3 的 x86_64 `defconfig` 直接生成。无网卡的 QEMU/KVM 客体中，候选内核关闭了 14 个允许移除的硬件选项中的 13 个；其余 1 个因插桩覆盖不足而保留。

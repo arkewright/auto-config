@@ -186,7 +186,7 @@ Element inspector(Frame const &f) {
         body.push_back(text("Runtime evidence") | bold);
         body.push_back(paragraph(observation(*r)));
         if (r->evidence.total) body.push_back(text("Coverage  " + std::to_string(r->evidence.covered) + "/" +
-                                                   std::to_string(r->evidence.total) + " source files"));
+                                                   std::to_string(r->evidence.total) + " objects"));
         if (not r->module.empty() and r->module != "-") body.push_back(text("Module    " + r->module));
     } else body.push_back(paragraph("Clear the filter to inspect an option."));
     body.push_back(filler());

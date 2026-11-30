@@ -26,6 +26,7 @@ std::string_view settingText(Setting const value) {
 Proposal automaticChoice(Row const &row, bool const modulesEnabled, Switch const declaration) {
     auto keep = [&](std::string_view why) { return Proposal{row.before, why}; };
     auto const &e = row.evidence;
+    if (e.incomplete) return keep("incomplete instrumentation coverage");
     if (not row.policy) return keep("outside observation scope");
     if (row.symbol == "CONFIG_MODULES") return keep("module infrastructure");
     if (row.policy == Policy::keep) return keep("protected by board policy");
@@ -51,7 +52,7 @@ Bundle materialize(Campaign const &campaign, std::span<Row const> const rows) {
         bool const manual = row.authority == Authority::manual;
         bool const explicitValue = row.locked or manual;
         bool const changed = row.before != row.current;
-        if (not explicitValue and not row.policy and not changed) continue;
+        if (not explicitValue and not row.policy and not row.evidence.incomplete and not changed) continue;
         auto const old = settingText(row.before), value = settingText(row.current);
         if (changed) changes << row.symbol << '\t' << old << '\t' << value << '\n';
         if (explicitValue)

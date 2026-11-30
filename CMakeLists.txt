@@ -15,6 +15,8 @@ if(KCFG_BUILD_PROCESSOR)
 endif()
 if(BUILD_TESTING)
   find_package(Python3 3.11 REQUIRED COMPONENTS Interpreter)
+  add_test(NAME kbuild-objects COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_build_objects.py)
+  add_test(NAME kbuild-rules COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_kbuild_rules.py)
   add_test(NAME kbuild-contract COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_kernel.py)
   add_test(NAME ubuntu-transport COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/qemu/test_guest.py)
   add_test(NAME board-workflow COMMAND ${Python3_EXECUTABLE} -I -m unittest discover

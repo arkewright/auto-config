@@ -73,8 +73,8 @@ bool moduleName(Text const name) {
            and std::ranges::all_of(name, [](char const c) { return identifierChar(c) or c == '-'; });
 }
 
-bool sourcePath(Text path) {
-    if (not path.ends_with(".c") or path.size() > 4095) return false;
+bool cleanPath(Text path, Text const suffix) {
+    if (not path.ends_with(suffix) or path.size() > 4095) return false;
     while (not path.empty()) {
         auto const slash = path.find('/');
         auto const part = path.substr(0, slash);
@@ -145,42 +145,152 @@ std::optional<Policy> policy(Text const value) {
     return std::nullopt;
 }
 
-Result<std::vector<Unit>> parseScope(Text const text) {
-    if (not cleanText(text)) return std::unexpected{"control character in scope"};
-    std::set<Text> sources;
-    std::map<std::string, Text> moduleOwners;
-    std::map<Text, std::pair<Text, Policy>> policies;
-    std::map<unsigned, Unit> indexed;
-    auto lines = Lines{text};
+std::optional<unsigned> scopeId(Text const field) {
+    auto const id = number<unsigned>(field);
+    if (not id or *id == 0 or *id > kMaxId) return std::nullopt;
+    return id;
+}
+
+std::string normalizedModule(Text const name) {
+    auto normalized = std::string{name};
+    std::ranges::replace(normalized, '-', '_');
+    return normalized;
+}
+
+bool recordOwner(Campaign &campaign, Text const symbol, ScopeOwner owner) {
+    auto &record = campaign.owners[std::string{symbol}];
+    if (record.policy) return record.module == owner.module and record.policy == owner.policy;
+    record.module = std::move(owner.module);
+    record.policy = owner.policy;
+    return true;
+}
+
+Result<void> parseLegacyScope(Campaign &campaign, Lines lines) {
+    auto sources = std::set<Text>{};
+    auto moduleOwners = std::map<std::string, Text>{};
+    auto indexed = std::map<unsigned, Unit>{};
     while (auto const row = lines.next()) {
         if (row->empty() or row->starts_with('#')) continue;
         auto const columns = fields<5>(*row);
         if (not columns) return lines.error("expected five tab-separated fields");
         auto const &[idText, symbol, module, rule, source] = *columns;
-        auto const id = number<unsigned>(idText);
+        auto const id = scopeId(idText);
         auto const action = policy(rule);
-        if (not id or *id == 0 or *id > kMaxId) return lines.error("ID outside 1..65535");
-        if (not action or not symbolName(symbol) or not moduleName(module) or not sourcePath(source))
+        if (not id) return lines.error("ID outside 1..65535");
+        if (not action or not symbolName(symbol) or not moduleName(module) or not cleanPath(source, ".c"))
             return lines.error("invalid symbol, module, policy or C source path");
         if (not sources.emplace(source).second) return lines.error("duplicate source path");
-        auto const group = std::pair{module, *action};
-        if (policies.try_emplace(symbol, group).first->second != group)
+        if (not recordOwner(campaign, symbol, {.module = std::string{module}, .policy = *action}))
             return lines.error("conflicting module or policy for one symbol");
-        if (module != "-") {
-            auto normalized = std::string{module};
-            std::ranges::replace(normalized, '-', '_');
-            if (moduleOwners.try_emplace(normalized, symbol).first->second != symbol)
-                return lines.error("module name belongs to multiple symbols");
-        }
-        auto unit = Unit{.symbol = std::string{symbol}, .module = std::string{module}, .policy = *action};
+        if (module != "-" and moduleOwners.try_emplace(normalizedModule(module), symbol).first->second != symbol)
+            return lines.error("module name belongs to multiple symbols");
+        auto unit = Unit{.owners = {std::string{symbol}}};
         if (not indexed.emplace(*id, std::move(unit)).second) return lines.error("duplicate ID");
     }
     if (indexed.empty() or indexed.rbegin()->first != indexed.size())
         return std::unexpected{"expected nonempty, dense IDs starting at 1"};
-    std::vector<Unit> units;
-    units.reserve(indexed.size());
-    for (auto &[id, unit] : indexed) units.push_back(std::move(unit));
-    return units;
+    campaign.units.reserve(indexed.size());
+    for (auto &[id, unit] : indexed) campaign.units.push_back(std::move(unit));
+    return {};
+}
+
+struct UnitRecords {
+    struct Record {
+        std::optional<Text> source;
+        std::set<Text> owners;
+    };
+    std::map<unsigned, Record> indexed;
+    std::set<Text> objects;
+};
+
+Result<void> parseUnitRecord(UnitRecords &records, Text const row) {
+    auto const columns = fields<4>(row);
+    if (not columns) return std::unexpected{"expected unit ID, object and source"};
+    auto const &[tag, idText, object, source] = *columns;
+    auto const id = scopeId(idText);
+    if (not id) return std::unexpected{"ID outside 1..65535"};
+    if (not cleanPath(object, ".o") or (source != "-" and not cleanPath(source, ".c")))
+        return std::unexpected{"invalid object or C source path"};
+    auto &record = records.indexed[*id];
+    if (record.source) return std::unexpected{"duplicate unit ID"};
+    if (not records.objects.emplace(object).second) return std::unexpected{"duplicate object path"};
+    record.source = source;
+    return {};
+}
+
+Result<void> parseOwnerRecord(Campaign &campaign, UnitRecords &records, Text const row) {
+    auto const columns = fields<5>(row);
+    if (not columns) return std::unexpected{"expected owner unit ID, symbol, module and policy"};
+    auto const &[tag, idText, symbol, module, rule] = *columns;
+    auto const id = scopeId(idText);
+    auto const action = policy(rule);
+    if (not id) return std::unexpected{"ID outside 1..65535"};
+    if (not action or not symbolName(symbol) or not moduleName(module))
+        return std::unexpected{"invalid symbol, module or policy"};
+    if (not recordOwner(campaign, symbol, {.module = std::string{module}, .policy = *action}))
+        return std::unexpected{"conflicting module or policy for one symbol"};
+    if (not records.indexed[*id].owners.emplace(symbol).second)
+        return std::unexpected{"duplicate unit and owner pair"};
+    return {};
+}
+
+Result<void> parseScopeRecord(Campaign &campaign, UnitRecords &records, Text const row) {
+    if (row.starts_with("unit\t")) return parseUnitRecord(records, row);
+    if (row.starts_with("owner\t")) return parseOwnerRecord(campaign, records, row);
+    if (row.starts_with("incomplete\t")) {
+        auto const symbol = row.substr(Text{"incomplete\t"}.size());
+        if (not symbolName(symbol)) return std::unexpected{"invalid incomplete symbol"};
+        auto &owner = campaign.owners[std::string{symbol}];
+        if (owner.incomplete) return std::unexpected{"duplicate incomplete symbol"};
+        owner.incomplete = true;
+        return {};
+    }
+    return std::unexpected{"expected unit, owner or incomplete record"};
+}
+
+void vetoSharedModules(Campaign &campaign) {
+    auto moduleOwners = std::map<std::string, ScopeOwner *>{};
+    for (auto &[symbol, owner] : campaign.owners) {
+        if (not owner.policy or owner.module == "-") continue;
+        auto const [first, unique] = moduleOwners.try_emplace(normalizedModule(owner.module), &owner);
+        if (not unique) {
+            first->second->module = "-";
+            owner.module = "-";
+        }
+    }
+    for (auto const &unit : campaign.units) {
+        if (unit.owners.size() <= 1) continue;
+        for (auto const &symbol : unit.owners) campaign.owners.at(symbol).module = "-";
+    }
+}
+
+Result<void> parseObjectScope(Campaign &campaign, Lines lines) {
+    auto records = UnitRecords{};
+    while (auto const row = lines.next()) {
+        if (auto const result = parseScopeRecord(campaign, records, *row); not result)
+            return lines.error(result.error());
+    }
+    auto const &indexed = records.indexed;
+    if (not indexed.empty() and indexed.rbegin()->first != indexed.size())
+        return std::unexpected{"expected dense IDs starting at 1"};
+    campaign.units.reserve(indexed.size());
+    for (auto const &[id, record] : indexed) {
+        if (not record.source) return std::unexpected{"owner references missing unit " + std::to_string(id)};
+        if (record.owners.empty()) return std::unexpected{"unit has no owner: " + std::to_string(id)};
+        auto unit = Unit{.owners = {}, .observable = *record.source != "-"};
+        unit.owners.reserve(record.owners.size());
+        for (auto const symbol : record.owners) unit.owners.emplace_back(symbol);
+        campaign.units.push_back(std::move(unit));
+    }
+    vetoSharedModules(campaign);
+    return {};
+}
+
+Result<void> parseScope(Campaign &campaign, Text const text) {
+    if (not cleanText(text)) return std::unexpected{"control character in scope"};
+    auto lines = Lines{text};
+    if (lines.next() == "KCFG-SCOPE\t2") return parseObjectScope(campaign, std::move(lines));
+    return parseLegacyScope(campaign, Lines{text});
 }
 
 std::optional<std::size_t> indexOf(Text const field, std::size_t const size) {
@@ -200,7 +310,8 @@ Result<void> addCoverage(std::vector<Unit> &units, Text const text) {
         if (not index or not sites) return lines.error("invalid ID or site count");
         if (seen[*index]) return lines.error("duplicate coverage ID");
         seen[*index] = true;
-        units[*index].covered = *sites > 0;
+        auto &unit = units[*index];
+        unit.covered = unit.observable and *sites > 0;
     }
     return {};
 }
@@ -271,11 +382,12 @@ Result<Campaign> parseCampaign(CampaignText const &inputs) {
     auto baseline = parseBaseline(inputs.baseline);
     if (not baseline) return std::unexpected{"baseline.config: " + baseline.error()};
     if (baseline->entries.empty()) return std::unexpected{"baseline.config: no Kconfig entries"};
-    auto units = parseScope(inputs.scope);
-    if (not units) return std::unexpected{"scope.tsv: " + units.error()};
-    auto const coverage = addCoverage(*units, inputs.coverage);
-    if (not coverage) return std::unexpected{"coverage.tsv: " + coverage.error()};
-    return Campaign{.id = std::string{*id}, .baseline = std::move(*baseline), .units = std::move(*units)};
+    auto campaign = Campaign{.id = std::string{*id}, .baseline = std::move(*baseline), .units = {}, .owners = {}};
+    if (auto const scope = parseScope(campaign, inputs.scope); not scope)
+        return std::unexpected{"scope.tsv: " + scope.error()};
+    if (auto const coverage = addCoverage(campaign.units, inputs.coverage); not coverage)
+        return std::unexpected{"coverage.tsv: " + coverage.error()};
+    return campaign;
 }
 
 Result<std::vector<Hits>> parseTrace(Text const trace, Campaign const &campaign) {

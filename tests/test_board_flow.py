@@ -140,6 +140,9 @@ bzImage Image vmlinuz.efi:
 \t@printf '6.12%s\\n' "$(LOCALVERSION)" > "$(O)/include/config/kernel.release"
 modules dtbs:
 \t@printf '%s\\n' $@ >> "$(LOG)"
+\t@if test "$@" = modules && test -x scripts/profile-build; then \\
+\t    scripts/profile-build "$(O)" "$(CC)" "$(LLVM)llvm-ar" "$(ARCH)" "$(KCFLAGS)" "$(MAKECMDGOALS)" "$(M)" "$(MO)"; \\
+\tfi
 modules_install:
 \t@mkdir -p "$(MODLIB)"; touch "$(MODLIB)/modules.order"
 dtbs_install:
@@ -177,18 +180,137 @@ p.write_text('\\n'.join(lines) + '\\n')
         self.assertTrue((out / "kernel/arch/x86/boot/bzImage").is_file())
         self.assertEqual(self.log.read_text().splitlines(), ["modules"])
 
-    def test_profile_entry_applies_one_mode_to_the_generated_inventory(self):
-        self.sdk()
+    def profile_source(self):
         self.kernel_source()
+        llvm = self.sdk()
+        ar = shutil.which("llvm-ar") or shutil.which("ar")
+        (llvm / "bin/llvm-ar").symlink_to(ar)
+        self.executable(llvm / "bin/clang", f'''#!{sys.executable} -I
+import sys
+from pathlib import Path
+args = sys.argv[1:]
+if '-c' in args:
+    target = Path(args[args.index('-o') + 1])
+    receipt = next((a.partition('=')[2] for a in args if a.startswith('-fplugin-arg-kcfgtrace-receipt=')), None)
+    if receipt:
+        header = Path(args[args.index('-include') + 1])
+        probe = header.read_text().splitlines()[-1].split()[-1]
+        Path(receipt).write_text('2\\n')
+        target.write_text('profiled ' + probe)
+    else:
+        target.write_text('plain')
+''')
+        self.executable(llvm / "bin/llvm-nm", f'''#!{sys.executable} -I
+import sys
+from pathlib import Path
+assert sys.argv[1:3] == ['--undefined-only', '--print-file-name']
+for target in sys.argv[3:]:
+    kind, _, probe = Path(target).read_text().partition(' ')
+    if kind == 'profiled':
+        print(f'{{target}}: U {{probe}}')
+''')
         drivers = self.deps / "linux/drivers"
         drivers.mkdir()
-        (drivers / "Kbuild").write_text("obj-$(CONFIG_LEFT) += left.o\nobj-$(CONFIG_RIGHT) += right.o\n")
-        for source in ("left.c", "right.c"):
-            (drivers / source).touch()
-        self.settings(INVENTORY_POLICY="keep")
+        for name in ("left", "right", "stale"):
+            (drivers / f"{name}.c").write_text(f"void {name}(void) {{}}\n")
+        (drivers / "Kbuild").write_text("""obj-$(CONFIG_LEFT) += left.o
+obj-$(CONFIG_RIGHT) += right.o
+obj-$(CONFIG_STALE) += stale.o
+""")
+        seed = self.base / "profile.config"
+        seed.write_text("CONFIG_MODULES=y\nCONFIG_TRACEPOINTS=y\nCONFIG_LEFT=y\nCONFIG_RIGHT=m\nCONFIG_STALE=y\n")
+        self.profile_log = self.base / "profile-calls"
+        self.env["PROFILE_LOG"] = str(self.profile_log)
+        self.executable(drivers.parent / "scripts/profile-build", f'''#!{sys.executable} -I
+import json, os, shlex, subprocess, sys
+from pathlib import Path
+obj, cc, ar, arch, flags, goals, ext, extout = sys.argv[1:]
+obj = Path(obj)
+config = (obj / '.config').read_text()
+cache = obj / 'mock-cache'
+with open(os.environ['PROFILE_LOG'], 'a') as log:
+    print(json.dumps([str(obj), cc, arch, flags, goals, ext, extout, config,
+                      cache.read_text() if cache.exists() else None]), file=log)
+if ext:
+    sys.exit(0)
+cache.write_text('built natively')
+(obj / 'drivers').mkdir(exist_ok=True)
+for name in ('left', 'right', 'stale'):
+    target = f'drivers/{{name}}.o'
+    source = Path.cwd() / f'drivers/{{name}}.c'
+    owner = f'-DKBUILD_MODNAME="{{name}}"'
+    mode = '-DMODULE' if name == 'right' else f'-DKBUILD_MODFILE="drivers/{{name}}"'
+    command = [cc, owner, mode, '-c', '-o', target, str(source)]
+    subprocess.run(command, cwd=obj, check=True)
+    (obj / f'drivers/.{{name}}.o.cmd').write_text(f'savedcmd_{{target}} := {{shlex.join(command)}}\\n')
+subprocess.run([ar, 'rcST', 'vmlinux.a', 'drivers/left.o'], cwd=obj, check=True)
+(obj / 'vmlinux.o').write_text('linked')
+(obj / '.vmlinux.o.cmd').write_text('savedcmd_vmlinux.o := ld -r -o vmlinux.o --whole-archive '
+                                     'vmlinux.a --no-whole-archive --start-group --end-group\\n')
+(obj / 'modules.order').write_text('drivers/right.o\\n')
+(obj / 'drivers/right.mod').write_text('drivers/right.o\\n')
+(obj / 'drivers/right.ko').write_text('module')
+''')
+        return llvm, seed
+
+    def profile_calls(self):
+        return [json.loads(line) for line in self.profile_log.read_text().splitlines()]
+
+    def test_profile_entry_builds_and_instruments_only_linked_units(self):
+        llvm, seed = self.profile_source()
+        self.settings(KERNEL_CONFIG=seed, INVENTORY_POLICY="keep", KBUILD_ARGS=["KCFLAGS=-O2 -g0"])
         self.cli("--build-kernel", "profile")
-        rows = (self.work / "profile/campaign/scope.tsv").read_text().splitlines()[1:]
-        self.assertEqual(rows, ["1\tCONFIG_LEFT\tleft\tkeep\tdrivers/left.c", "2\tCONFIG_RIGHT\tright\tkeep\tdrivers/right.c"])
+        profile = self.work / "profile"
+        discovery, kernel, campaign = (profile / name for name in ("discovery", "kernel", "campaign"))
+        config = seed.read_text() + "CONFIG_NORMALIZED=y\n"
+        first, second, collector = self.profile_calls()
+        native = str(llvm / "bin/clang")
+        settings = ["x86_64", "-O2 -g0", "bzImage modules", "", "", config, None]
+        self.assertEqual(first, [str(discovery), native, *settings])
+        self.assertEqual(second, [str(kernel), str(campaign / "clang"), *settings])
+        self.assertEqual(collector[:8], [str(kernel), native, "x86_64", "-O2 -g0", "modules",
+                                          str(ROOT / "driver"), str(profile / "driver"), config])
+        self.assertEqual((campaign / "scope.tsv").read_text().splitlines(), [
+            "KCFG-SCOPE\t2",
+            "unit\t1\tdrivers/left.o\tdrivers/left.c", "owner\t1\tCONFIG_LEFT\tleft\tkeep",
+            "unit\t2\tdrivers/right.o\tdrivers/right.c", "owner\t2\tCONFIG_RIGHT\tright\tkeep",
+            "incomplete\tCONFIG_STALE",
+        ])
+        self.assertEqual((campaign / "coverage.tsv").read_text(), "1\t2\n2\t2\n")
+        for name in ("left", "right", "stale"):
+            self.assertEqual((discovery / f"drivers/{name}.o").read_text(), "plain")
+        self.assertEqual((kernel / "drivers/stale.o").read_text(), "plain")
+        self.assertEqual([p.name for p in (self.work / "packages").iterdir()], ["kernel-profile.tar.gz"])
+        release = (kernel / "include/config/kernel.release").read_text().strip()
+        with tarfile.open(self.work / "packages/kernel-profile.tar.gz") as bundle:
+            self.assertIn(f"kernel-profile/boot/vmlinuz-{release}", bundle.getnames())
+
+    def test_profile_refreshes_only_a_proven_compatible_baseline_in_private(self):
+        _, seed = self.profile_source()
+        for case in ("compatible", "no provenance", "different native arguments", "different effective config"):
+            with self.subTest(case=case):
+                self.work = self.base / case.replace(" ", "-")
+                self.profile_log.unlink(missing_ok=True)
+                self.settings(KERNEL_CONFIG=seed)
+                self.cli("--build-kernel", "baseline")
+                baseline = self.work / "baseline/kernel"
+                cache = baseline / "mock-cache"
+                cache.write_text("existing baseline objects")
+                if case == "no provenance":
+                    (baseline.parent / ".kcfg-build-context").unlink()
+                elif case == "different native arguments":
+                    self.settings(KERNEL_CONFIG=seed, KBUILD_ARGS=["KCFLAGS=-O2 -g0"])
+                elif case == "different effective config":
+                    self.settings(KERNEL_CONFIG=seed, CONFIG_OPTIONS=["-e", "FIXTURE_EXTRA"])
+                self.cli("--build-kernel", "profile")
+                _, first, second, collector = self.profile_calls()
+                discovery = self.work / "profile/discovery"
+                self.assertEqual(first[0], str(discovery))
+                self.assertEqual(first[-1], "existing baseline objects" if case == "compatible" else None)
+                self.assertEqual(cache.read_text(), "existing baseline objects")
+                self.assertEqual((discovery / cache.name).read_text(), "built natively")
+                self.assertEqual(second[0], collector[0])
+                self.assertNotEqual(second[0], first[0])
 
     def test_riscv_selects_image_and_device_trees_by_changing_arch_only(self):
         self.sdk()
@@ -303,7 +425,7 @@ modules_install:
             (campaign / "campaign.id", "1" * 64 + "\n"),
             (campaign / "build.json", '{"arch":"x86_64"}\n'),
             (campaign / "baseline.config", "CONFIG_MODULES=y\nCONFIG_LATE=y\n"),
-            (campaign / "scope.tsv", "1\tCONFIG_LATE\tlate\tauto\tdrivers/late.c\n"),
+            (campaign / "scope.tsv", "KCFG-SCOPE\t2\nunit\t1\tdrivers/late.o\tdrivers/late.c\nowner\t1\tCONFIG_LATE\tlate\tauto\n"),
             (campaign / "coverage.tsv", "1\t1\n"),
             (plan / "campaign.id", "1" * 64 + "\n"),
             (plan / "changes.tsv", "CONFIG_LATE\ty\tm\n"),

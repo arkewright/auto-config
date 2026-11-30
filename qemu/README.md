@@ -12,7 +12,7 @@ QEMU 在宿主机上引导 x86_64 内核和 Ubuntu Base，用于回归采集、�
 qemu/replay.sh build/qemu-01 .env
 ```
 
-最后一条也可写成 `just replay build/qemu-01`。使用尚不存在的输出目录；脚本继承指定配置中的工具链和宿主构建位置。它以 `allnoconfig` 和两个 x86_64 客体片段生成测试基线，通过 `./kcfg --env` 构建三版内核，按自动生成的文件编号检查命中，并用候选包中的模块运行[四次启动](../docs/validation.md#复现)。
+最后一条也可写成 `just replay build/qemu-01`。使用尚不存在的输出目录；脚本继承指定配置中的工具链和宿主构建位置。它以 `allnoconfig` 和两个 x86_64 客体片段生成测试基线，通过 `./kcfg --env` 构建三版内核，按本次构建的对象编号检查命中，并用候选包中的模块运行[四次启动](../docs/validation.md#复现)。
 
 默认首次启动时下载 Ubuntu Base 24.04.4 amd64，之后复用缓存。离线时可指定本机归档：
 

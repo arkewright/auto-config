@@ -3,31 +3,27 @@
 import argparse
 import base64
 import json
-import os
 import re
 import secrets
 import shlex
 import shutil
 import subprocess
 import sys
-from collections import Counter, defaultdict
-from dataclasses import dataclass
 from pathlib import Path
+
+# The host runs Python in isolated mode; import only our installed sibling scripts.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from capture_manifest import (
+    inventory,
+    read_gaps,
+    read_members,
+    write_gaps,
+    write_members,
+)
+from capture_scope import SYMBOL, read_scope
 
 DRIVER = Path(__file__).resolve().parents[1] / "driver"
 CAPTURE_CONFIG = {"CONFIG_MODULES": "y", "CONFIG_TRACEPOINTS": "y", "CONFIG_TRIM_UNUSED_KSYMS": "n"}
-SYMBOL = r"CONFIG_[A-Za-z0-9_]+"
-MODULE = r"[A-Za-z0-9_][A-Za-z0-9_-]*"
-SOURCE = r"(?:[A-Za-z0-9_+-]+/)+[A-Za-z0-9_+-]+\.c"
-SUBSYSTEMS = ("drivers", "fs", "net", "sound")
-
-
-@dataclass(frozen=True)
-class Unit:
-    symbol: str
-    module: str
-    policy: str
-    source: str
 
 
 def config_values(path):
@@ -45,105 +41,6 @@ def config_values(path):
     return values
 
 
-def supported_source(source):
-    return (re.fullmatch(SOURCE, source) and
-            (source.partition("/")[0] in SUBSYSTEMS or source == "kernel/configs.c"))
-
-
-def read_scope(path, linux):
-    indexed, choices, owners, sources = {}, {}, {}, set()
-    for lineno, line in enumerate(path.read_text().splitlines(), 1):
-        if not line or line.startswith("#"):
-            continue
-        fields = line.split("\t")
-        if len(fields) != 5:
-            raise ValueError(f"{path}:{lineno}: expected id, symbol, module, policy and source")
-        number, symbol, module, policy, source = fields
-        if not re.fullmatch(r"[1-9][0-9]{0,4}", number) or int(number) > 65535:
-            raise ValueError(f"invalid probe id: {number}")
-        if not re.fullmatch(SYMBOL, symbol) or policy not in {"auto", "keep", "drop", "defer"}:
-            raise ValueError(f"invalid policy: {line}")
-        if not re.fullmatch(MODULE, module) and not (module == "-" and policy != "defer"):
-            raise ValueError(f"invalid module: {module}")
-        if not supported_source(source) or not (linux / source).is_file():
-            raise ValueError(f"unsupported or missing source: {source}")
-        if int(number) in indexed or source in sources:
-            raise ValueError(f"duplicate source or id: {line}")
-        if choices.setdefault(symbol, (module, policy)) != (module, policy):
-            raise ValueError(f"conflicting module or policy for {symbol}")
-        if module != "-" and owners.setdefault(module.replace("-", "_"), symbol) != symbol:
-            raise ValueError(f"ambiguous module: {module}")
-        indexed[int(number)] = Unit(symbol, module, policy, source)
-        sources.add(source)
-    if not indexed or max(indexed) != len(indexed):
-        raise ValueError("scope ids must be dense from 1")
-    return [indexed[i] for i in range(1, len(indexed) + 1)]
-
-
-def literal_bindings(directory):
-    """Return direct C bindings and symbols whose visible rules also own unresolved objects."""
-    makefile = directory / "Kbuild"
-    if not makefile.is_file():
-        makefile = directory / "Makefile"
-    bindings, unresolved = defaultdict(set), set()
-    if not makefile.is_file():
-        return bindings, unresolved
-    nesting = 0
-    for line in makefile.read_text(errors="replace").replace("\\\n", " ").splitlines():
-        rule = line.partition("#")[0].strip()
-        if re.match(r"(?:ifeq|ifneq|ifdef|ifndef)\b", rule):
-            nesting += 1
-        elif rule == "endif":
-            nesting = max(0, nesting - 1)
-        elif m := re.fullmatch(rf"obj-(?:\$\(({SYMBOL})\)|([ym]))\s*(?:\+=|:=|=)\s*(.+)", rule):
-            owner = m[1] or m[2]
-            for name in m[3].split():
-                if re.fullmatch(r"[\w+-]+\.o", name):
-                    source = directory / (name[:-2] + ".c")
-                    if source.is_file():
-                        bindings[source].add(owner)
-                        if not nesting:
-                            continue
-                unresolved.add(owner)
-                unresolved.update(re.findall(SYMBOL, name))
-            continue
-        # A guard, composite member or other Make expression can use the same switch elsewhere.
-        unresolved.update(re.findall(SYMBOL, rule))
-    return bindings, unresolved
-
-
-def inventory(linux, default_policy):
-    directories = {linux / "kernel"}
-    for subsystem in SUBSYSTEMS:
-        for directory, _, files in os.walk(linux / subsystem):
-            if "Makefile" in files or "Kbuild" in files:
-                directories.add(Path(directory))
-    bindings, unresolved = [], set()
-    owners = defaultdict(set)
-    for directory in sorted(directories):
-        direct, unknown = literal_bindings(directory)
-        unresolved.update(unknown)
-        for source, symbols in sorted(direct.items()):
-            path = source.relative_to(linux).as_posix()
-            module = source.stem.replace("-", "_")
-            owners[module].update(symbols)
-            if len(symbols) != 1 or not supported_source(path):
-                unresolved.update(symbols)
-                continue
-            symbol, = symbols
-            if symbol.startswith("CONFIG_"):
-                bindings.append((symbol, module, path))
-    counts = Counter(symbol for symbol, _, _ in bindings)
-    units = []
-    for symbol, module, path in bindings:
-        if symbol not in unresolved:
-            unique = counts[symbol] == 1 and len(owners[module]) == 1 and re.fullmatch(MODULE, module)
-            units.append(Unit(symbol, module if unique else "-", default_policy, path))
-    if not 0 < len(units) <= 65535:
-        raise ValueError(f"expected 1..65535 unambiguous direct C bindings, found {len(units)}")
-    return units
-
-
 def probe_symbol(key):
     # BASIC_MODVERSIONS allows 55 characters plus NUL on 64-bit targets.
     return "kc_" + base64.b32encode(bytes.fromhex(key)).decode("ascii").rstrip("=").lower()
@@ -156,34 +53,42 @@ def read_campaign_id(directory):
     return value[:-1].decode("ascii")
 
 
-def compiler_wrapper(linux, cc, campaign, plugin, units):
-    lookup = campaign / "by-source"
+def compiler_wrapper(linux, objtree, cc, campaign, plugin, units):
+    lookup = campaign / "by-object"
     for i, unit in enumerate(units, 1):
-        entry = lookup / unit.source
+        if unit.source == "-":
+            continue
+        entry = lookup / unit.object
         entry.parent.mkdir(parents=True, exist_ok=True)
-        entry.write_text(f"{i}\n")
+        entry.write_text(f"{i}\t{unit.source}\n")
+
     def quote(value):
         return shlex.quote(str(value))
-    # genksyms must see the bridge, but only an actual .o compile writes a receipt.
+
     wrapper = campaign / "clang"
     wrapper.write_text(f'''#!/bin/sh
-src={quote(linux)}; map={quote(lookup)}; cc={quote(cc)}; conf={quote(campaign / 'bridge-config.h')}
-id=0; obj=; next=0; compile=0
+src={quote(linux)}; out={quote(objtree)}; map={quote(lookup)}; cc={quote(cc)}; conf={quote(campaign / 'bridge-config.h')}
+input=; object=; next=; compile=
 for a do
-    if [ "$next" = 1 ]; then obj=$a; next=0; continue; fi
+    case "$next" in output) object=$a; next=; continue ;; skip) next=; continue ;; esac
     case "$a" in
-    -o) next=1 ;; -c) compile=1 ;;
-    "$src/init/init_task.c") id=bridge ;;
-    "$src/"*.c) file=$map/${{a#"$src/"}}; if [ -f "$file" ]; then IFS= read -r id < "$file" || exit 1; fi ;;
+    -o) next=output ;; -c) compile=1 ;;
+    -include|-imacros|-MF|-MT|-MQ|-x|-Xclang) next=skip ;;
+    *.c) input=$a ;;
     esac
 done
-case "$id" in
-bridge) exec "$cc" "$@" -include "$conf" -include {quote(DRIVER / 'bridge.c')} ;;
-0) ;;
-*) case "$compile:$obj" in
-   1:*.o) exec "$cc" -include "$conf" -include {quote(DRIVER / 'probe.h')} -fplugin={quote(plugin)} \\
-       "-fplugin-arg-kcfgtrace-id=$id" "-fplugin-arg-kcfgtrace-receipt="{quote(campaign / 'receipts')}/"$id" "$@" ;;
-   esac ;;
+case "$input" in '') exec "$cc" "$@" ;; /*) ;; *) input=$(realpath -m -- "$input") ;; esac
+if [ "$input" = "$src/init/init_task.c" ]; then
+    exec "$cc" "$@" -include "$conf" -include {quote(DRIVER / 'bridge.c')}
+fi
+case "$compile:$object" in 1:*.o)
+    case "$object" in /*) ;; *) object=$PWD/${{object#./}} ;; esac
+    case "$object" in "$out/"*) entry=$map/${{object#"$out/"}}
+        if [ -f "$entry" ] && read -r id expected < "$entry" && [ "$input" = "$src/$expected" ]; then
+            exec "$cc" -include "$conf" -include {quote(DRIVER / 'probe.h')} -fplugin={quote(plugin)} \\
+                "-fplugin-arg-kcfgtrace-id=$id" "-fplugin-arg-kcfgtrace-receipt="{quote(campaign / 'receipts')}/"$id" "$@"
+        fi ;;
+    esac ;;
 esac
 exec "$cc" "$@"
 ''')
@@ -195,105 +100,69 @@ def prepare(args):
     for symbol, value in CAPTURE_CONFIG.items():
         if values.get(symbol, "n") != value:
             raise ValueError(f"profiling requires {symbol}={value}")
-    linux, campaign = args.linux.resolve(), args.campaign.resolve()
-    units = inventory(linux, args.default_policy)
+    linux, discovery, obj = args.linux.resolve(), args.discovery.resolve(), args.obj.resolve()
+    if discovery == obj or any(config_values(tree / ".config") != values for tree in (discovery, obj)):
+        raise ValueError("discovery and profiling require separate object directories with the same effective configuration")
+    scope, records, gaps = inventory(linux, discovery, args.ar, values, args.default_policy)
+    campaign = args.campaign.resolve()
     campaign.mkdir(parents=True)
     (campaign / "receipts").mkdir()
     shutil.copyfile(args.config, campaign / "baseline.config")
-    with (campaign / "scope.tsv").open("w") as out:
-        print("# id\tKconfig symbol\tmodule\tpolicy\ttranslation unit", file=out)
-        for i, unit in enumerate(units, 1):
-            print(i, unit.symbol, unit.module, unit.policy, unit.source, sep="\t", file=out)
+    scope.write(campaign / "scope.tsv")
+    write_members(campaign / "membership.tsv", records)
+    write_gaps(campaign / "discovery-gaps.tsv", gaps)
     key = secrets.token_hex(32)
     name = probe_symbol(key)
     (campaign / "campaign.id").write_text(key + "\n")
-    (campaign / "bridge-config.h").write_text(f'#define KCFG_ID "{key}"\n#define KCFG_COUNT {len(units)}\n'
+    (campaign / "bridge-config.h").write_text(f'#define KCFG_ID "{key}"\n#define KCFG_COUNT {len(scope.units)}\n'
                                                f'#define KCFG_LINK_NAME "{name}"\n#define KCFG_LINK_SYMBOL {name}\n')
-    compiler_wrapper(linux, args.cc, campaign, args.plugin.resolve(), units)
+    compiler_wrapper(linux, obj, args.cc, campaign, args.plugin.resolve(), scope.units)
 
 
-def compiled_inputs(cmd, *, config_deps=False):
-    if not cmd.is_file():
-        return (), set()
-    with cmd.open(errors="replace") as stream:
-        match = re.search(r'''-DKBUILD_MODNAME='?"([A-Za-z0-9_:-]+)"''', stream.readline())
-        names = tuple(name.replace("-", "_") for name in match[1].split(":")) if match else ()
-        keys = set()
-        if config_deps:
-            for name, suffix in re.findall(r"\$\(wildcard include/config/([A-Za-z0-9_/]+)(\.h)?\)", stream.read()):
-                # Older fixdep output spells SERIAL_8250_CONSOLE as serial/8250/console.h.
-                keys.add("CONFIG_" + (name.upper().replace("/", "_") if suffix else name))
-    return names, keys
-
-
-def object_owner(target):
-    names, _ = compiled_inputs(target.with_name(f".{target.name}.cmd"))
-    return names[0] if len(names) == 1 else None
-
-
-def omitted_members(linux, obj, units, bindings):
-    # Only symbols with a compiled owner could otherwise claim full coverage.
-    symbols = set()
-    listed = defaultdict(set)
-    by_owner = defaultdict(set)
-    for u in units:
-        source = Path(u.source)
-        listed[u.symbol].add(source)
-        if owner := object_owner(obj / source.with_suffix(".o")):
-            by_owner[owner].add(u.symbol)
-            symbols.add(u.symbol)
-    if not symbols:
-        return {}
-    missing = {}
-    for directory, _, files in os.walk(obj):
-        targets = {f for f in files if f.endswith(".o")}
-        targets.update(f[1:-4] for f in files if f.startswith(".") and f.endswith(".o.cmd"))
-        for name in sorted(targets):
-            if name.endswith(".mod.o"):
-                continue
-            target = Path(directory, name).relative_to(obj)
-            source = target.with_suffix(".c")
-            cmd = Path(directory, f".{name}.cmd")
-            names, deps = compiled_inputs(cmd, config_deps=True)
-            owners = {s for owner in names for s in by_owner.get(owner, ())}
-            owners.update((bindings(linux / source) | deps) & symbols)
-            for symbol in owners:
-                if source not in listed[symbol]:
-                    missing.setdefault(symbol, target)
-    return missing
+def verified_sites(nm, obj, campaign, units, actual, probe):
+    counts = {}
+    for i, u in enumerate(units, 1):
+        receipt = campaign / "receipts" / str(i)
+        if (u.source != "-" and actual.get(u.object) == u.source and (obj / u.object).is_file() and receipt.is_file()):
+            sites = int(receipt.read_text())
+            if sites > 0:
+                counts[u.object] = sites
+    paths = list(counts)
+    verified = {}
+    for start in range(0, len(paths), 128):
+        batch = paths[start:start + 128]
+        result = subprocess.run([nm, "--undefined-only", "--print-file-name", *batch], cwd=obj,
+                                capture_output=True, text=True, check=False)
+        if result.returncode:
+            raise ValueError(f"cannot read compiled probe references: {result.stderr.strip()}")
+        for line in result.stdout.splitlines():
+            path, sep, symbols = line.partition(":")
+            if sep and path in counts and symbols.split()[-1:] == [probe]:
+                verified[path] = counts[path]
+    return verified
 
 
 def coverage(args):
-    linux, campaign, obj = args.linux.resolve(), args.campaign, args.obj
-    units = read_scope(campaign / "scope.tsv", linux)
-    key = read_campaign_id(campaign)
-    name = probe_symbol(key)
-    directories = {}
-    def bindings(source):
-        if source.parent not in directories:
-            directories[source.parent], _ = literal_bindings(source.parent)
-        return directories[source.parent].get(source, set())
-    missing = omitted_members(linux, obj, units, bindings)
-    for opt, target in sorted(missing.items()):
-        print(f"keeping {opt}: Kbuild records a dependency outside observation in {target}", file=sys.stderr)
-    with (campaign / "coverage.tsv").open("w") as counts, (campaign / "objects.tsv").open("w") as objects:
-        print("id\tsource\tkbuild_module\tverified_sites", file=objects)
-        for i, u in enumerate(units, 1):
-            receipt = campaign / "receipts" / str(i)
-            target = (obj / u.source).with_suffix(".o")
-            owner = object_owner(target)
-            direct = bindings(linux / u.source)
-            count = 0
-            expected_owner = target.stem if u.module == "-" and direct else u.module
-            if (u.symbol not in missing and owner and (expected_owner == "-" or expected_owner.replace("-", "_") == owner) and
-                    (not direct or direct == {u.symbol}) and receipt.is_file() and target.is_file()):
-                sites = int(receipt.read_text())
-                if sites > 0:
-                    undefined = subprocess.check_output([args.nm, "--undefined-only", target], text=True)
-                    if any(line.split()[-1:] == [name] for line in undefined.splitlines()):
-                        count = sites
-            print(i, count, sep="\t", file=counts)
-            print(i, u.source, owner or "-", count, sep="\t", file=objects)
+    linux, campaign, obj = args.linux.resolve(), args.campaign, args.obj.resolve()
+    scope = read_scope(campaign / "scope.tsv")
+    after, records, new_gaps = inventory(linux, obj, args.ar, config_values(obj / ".config"), "auto")
+    gaps = read_gaps(campaign / "discovery-gaps.tsv")
+    for s, notes in new_gaps.items():
+        gaps[s].update(notes)
+    for r in sorted(set(read_members(campaign / "membership.tsv")) ^ set(records)):
+        for s in r.selectors:
+            gaps[s].add(f"membership changed between passes: {r.target} / {r.object}")
+    for s, group in scope.groups.items():
+        if s not in after.groups or group.module != after.groups[s].module:
+            gaps[s].add("module attribution changed between passes")
+    write_gaps(campaign / "coverage-gaps.tsv", gaps)
+    scope.incomplete = set(gaps)
+    scope.write(campaign / "scope.tsv")
+    probe = probe_symbol(read_campaign_id(campaign))
+    verified = verified_sites(args.nm, obj, campaign, scope.units, {r.object: r.source for r in records}, probe)
+    with (campaign / "coverage.tsv").open("w") as counts:
+        for i, u in enumerate(scope.units, 1):
+            print(i, verified.get(u.object, 0), sep="\t", file=counts)
     release = (obj / "include/config/kernel.release").read_text().strip()
     (campaign / "build.json").write_text(json.dumps({"arch": args.arch, "release": release}, indent=2) + "\n")
 
@@ -318,19 +187,18 @@ def validate_plan(args):
         raise ValueError("proposal is for a different capture campaign")
     if json.loads((campaign / "build.json").read_text())["arch"] != args.arch:
         raise ValueError("target architecture changed since capture")
-    units = read_scope(campaign / "scope.tsv", args.linux)
+    scope = read_scope(campaign / "scope.tsv")
     baseline = config_values(campaign / "baseline.config")
-    allowed = {u.symbol: u.policy for u in units}
     sites = {int(i): int(n) for i, n in (row.split("\t") for row in (campaign / "coverage.tsv").read_text().splitlines())}
-    for i, u in enumerate(units, 1):
-        if sites.get(i, 0) <= 0 or u.symbol == "CONFIG_MODULES":
-            allowed[u.symbol] = "keep"
-
+    incomplete = scope.incomplete | {"CONFIG_MODULES"}
+    for i, u in enumerate(scope.units, 1):
+        if u.source == "-" or sites.get(i, 0) <= 0:
+            incomplete.update(u.owners)
     overrides = explicit_settings(plan, baseline)
     modules_enabled = overrides.get("CONFIG_MODULES", baseline.get("CONFIG_MODULES")) == "y"
-    removable = {symbol for symbol, policy in allowed.items() if policy in {"auto", "drop"}}
-    deferrable = {u.symbol: u.module for u in units if modules_enabled and u.module != "-"
-                  and allowed[u.symbol] in {"auto", "defer"}}
+    removable = {s for s, g in scope.groups.items() if s not in incomplete and g.policy in {"auto", "drop"}}
+    deferrable = {s: g.module for s, g in scope.groups.items() if modules_enabled and g.module != "-"
+                  and s not in incomplete and g.policy in {"auto", "defer"}}
     changes = {}
     for row in (plan / "changes.tsv").read_text().splitlines():
         match = re.fullmatch(rf"({SYMBOL})\t([nmy])\t([nmy])", row)
@@ -365,11 +233,15 @@ def main():
     common.add_argument("--campaign", required=True, type=Path)
     start = sub.add_parser("prepare", parents=[common])
     start.add_argument("--config", required=True, type=Path)
+    start.add_argument("--discovery", required=True, type=Path)
+    start.add_argument("--obj", required=True, type=Path)
+    start.add_argument("--ar", required=True)
     start.add_argument("--cc", required=True)
     start.add_argument("--plugin", required=True, type=Path)
     start.add_argument("--default-policy", choices=("auto", "keep", "drop"), default="auto")
     finish = sub.add_parser("coverage", parents=[common])
     finish.add_argument("--obj", required=True, type=Path)
+    finish.add_argument("--ar", required=True)
     finish.add_argument("--nm", required=True)
     finish.add_argument("--arch", required=True)
     review = sub.add_parser("validate-plan", parents=[common])
