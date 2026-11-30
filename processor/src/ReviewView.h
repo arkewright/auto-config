@@ -1,35 +1,16 @@
 #pragma once
 
 #include "Boundary.h"
+#include "ReviewKeys.h"
 
 #include <ftxui/dom/elements.hpp>
 #include <ftxui/screen/box.hpp>
 
-#include <array>
 #include <deque>
 #include <optional>
 #include <string_view>
 
 namespace kcfg::review {
-
-enum class Mode { normal, search, command, edit, help, settings, discard, actions };
-enum class Action { list, row, editRow, actions, search, changes, edit, reset, conflict, analyze, undo, save, apply,
-                    settings, help, quit, command, back, accept, yes, module, no, normalization, animations,
-                    discard, helpUp, helpDown };
-
-struct Command {
-    Action action;
-    std::string_view key;
-    std::string_view label;
-};
-
-inline constexpr std::array commands{
-    Command{Action::search, "/", "Find"}, Command{Action::changes, "d", "Changes"}, Command{Action::edit, "i", "Edit"},
-    Command{Action::reset, "r", "Release"}, Command{Action::conflict, "c", "Conflict"}, Command{Action::analyze, "a", "Analyze"},
-    Command{Action::undo, "u", "Undo"}, Command{Action::save, "s", "Save"}, Command{Action::apply, "A", "Apply"},
-    Command{Action::settings, "S", "Settings"}, Command{Action::help, "?", "Help"}, Command{Action::command, ":", "Command"},
-    Command{Action::quit, "q", "Quit"},
-};
 
 struct Target {
     Action action;
@@ -64,7 +45,7 @@ struct View {
 
 std::size_t pageSize(Dimensions size);
 std::size_t helpPageSize(Dimensions size);
-std::size_t helpLineCount();
+std::size_t helpLineCount(Dimensions size);
 ftxui::Element drawEditor(View const &view, Dimensions size, HitMap &hits);
 
 } // namespace kcfg::review

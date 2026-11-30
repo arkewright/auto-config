@@ -22,6 +22,20 @@ std::size_t advance(std::size_t pos, std::size_t last, std::size_t step, bool do
     return down ? pos + std::min(step, last - pos) : pos - std::min(step, pos);
 }
 
+std::string_view keyName(Event const &event) {
+    static const std::pair<Event const *, std::string_view> named[]{
+        {&Event::ArrowUp, "Up"}, {&Event::ArrowDown, "Down"}, {&Event::Home, "Home"}, {&Event::End, "End"},
+        {&Event::PageDown, "PgDn"}, {&Event::PageUp, "PgUp"}, {&Event::Return, "Enter"},
+        {&Event::Escape, "Esc"}, {&Event::Backspace, "Backspace"}, {&Event::CtrlC, "Ctrl-c"},
+        {&Event::CtrlD, "Ctrl-d"}, {&Event::CtrlU, "Ctrl-u"}, {&Event::CtrlF, "Ctrl-f"}, {&Event::CtrlB, "Ctrl-b"},
+    };
+    for (auto const &[key, name] : named) if (event == *key) return name;
+    if (event.input() == " ") return "Space";
+    if (event.input() == "\x1b[1~") return "Home";
+    if (event.input() == "\x1b[4~") return "End";
+    return event.input().size() == 1 ? std::string_view{event.input()} : std::string_view{};
+}
+
 bool matches(std::string const &name, std::string const &query) {
     auto const fold = [](char c) { return c >= 'a' and c <= 'z' ? c - ('a' - 'A') : c; };
     return query.empty() or std::search(name.begin(), name.end(), query.begin(), query.end(),
@@ -129,26 +143,20 @@ private:
     }
 
     void moveHelp(bool down, std::size_t step) {
-        auto const last = helpLineCount() - std::min(helpLineCount(), helpPageSize(terminalSize()));
-        helpOffset = advance(helpOffset, last, step, down);
+        auto const size = terminalSize();
+        auto const count = helpLineCount(size);
+        helpOffset = advance(helpOffset, count - std::min(count, helpPageSize(size)), step, down);
     }
 
     void enterCommand() {
         mode = Mode::normal;
-        if (command == "w") return perform({Action::save});
-        if (command == "wq" or command == "apply") return perform({Action::apply});
-        if (command == "q") return perform({Action::quit});
-        if (command == "q!") { screen.Exit(); return; }
-        if (command == "analyze") return perform({Action::analyze});
-        if (command == "undo") return perform({Action::undo});
-        if (command == "help") return perform({Action::help});
-        if (command == "settings") return perform({Action::settings});
+        for (auto const &entry : colonCommands) if (command == entry.name) return perform({entry.action});
         tell("Unknown command: " + command, true);
     }
 
     void perform(Target target) {
         awaitingG = false;
-        if (mode == Mode::actions) mode = Mode::normal;
+        if (mode == Mode::actions and std::ranges::contains(commands, target.action, &Shortcut::action)) mode = Mode::normal;
         switch (target.action) {
         case Action::list: break;
         case Action::row: case Action::editRow: {
@@ -193,16 +201,49 @@ private:
             if (mode == Mode::search) { filter = previousFilter; filterRows(previousRow); }
             mode = Mode::normal;
             break;
-        case Action::accept: if (mode == Mode::command) enterCommand(); else mode = Mode::normal; break;
+        case Action::accept:
+            if (mode == Mode::command) enterCommand();
+            else if (mode == Mode::actions) perform({commands[menuCursor].action});
+            else if (mode == Mode::settings) perform({menuCursor == 0 ? Action::normalization : Action::animations});
+            else mode = Mode::normal;
+            break;
+        case Action::menuUp: case Action::menuDown:
+            menuCursor = advance(menuCursor, mode == Mode::settings ? 1 : commands.size() - 1, 1, target.action == Action::menuDown);
+            break;
+        case Action::clearFilter: { auto anchor = rowIndex(); filter.clear(); filterRows(anchor); tell(""); break; }
+        case Action::erase: case Action::clearInput: {
+            auto &buffer = mode == Mode::search ? filter : command;
+            if (target.action == Action::clearInput) buffer.clear();
+            else if (not buffer.empty()) buffer.pop_back();
+            if (mode == Mode::search) filterRows(previousRow);
+            break;
+        }
+        case Action::first: cursor = 0; break;
+        case Action::last: if (not visible.empty()) cursor = visible.size() - 1; break;
+        case Action::nextMatch: case Action::previousMatch:
+            if (visible.empty()) break;
+            if (filter.empty()) tell("Use / to search first");
+            else cursor = (cursor + (target.action == Action::nextMatch ? 1 : visible.size() - 1)) % visible.size();
+            break;
+        case Action::down: case Action::up: case Action::halfDown: case Action::halfUp: case Action::pageDown: case Action::pageUp: {
+            if (visible.empty()) break;
+            auto const action = target.action;
+            auto const page = pageSize(terminalSize());
+            auto const step = action == Action::halfDown or action == Action::halfUp ? std::max<std::size_t>(1, page / 2) :
+                action == Action::pageDown or action == Action::pageUp ? page : 1;
+            cursor = advance(cursor, visible.size() - 1, step, action == Action::down or action == Action::halfDown or action == Action::pageDown);
+            break;
+        }
         }
     }
 
     Element OnRender() override {
         auto const size = terminalSize();
-        if (size.width != frameSize.width or size.height != frameSize.height) invalidatePointer();
+        if (size.width != frameSize.width or size.height != frameSize.height) {
+            invalidatePointer();
+            if (mode == Mode::help) moveHelp(false, 0);
+        }
         fitViewport(pageSize(size));
-        auto const count = helpLineCount();
-        helpOffset = std::min(helpOffset, count - std::min(count, helpPageSize(size)));
         hits.clear();
         frameSize = size; frameMode = mode; freshFrame = true;
         return drawEditor({.mode = mode, .rows = session.rows(), .visible = visible, .conflicts = conflicts,
@@ -247,72 +288,18 @@ private:
         return true;
     }
 
-    bool input(Event const &event) {
-        if (event == Event::Escape) { perform({Action::back}); return true; }
-        if (event == Event::Return) { perform({Action::accept}); return true; }
-        bool const searching = mode == Mode::search;
-        auto &buffer = searching ? filter : command;
-        if (event == Event::Backspace) { if (not buffer.empty()) buffer.pop_back(); }
-        else if (event == Event::CtrlU) buffer.clear();
-        else if (event.is_character() and std::ranges::all_of(event.input(), [](char c) { return c >= ' ' and c <= '~'; }))
-            buffer += event.input();
-        else return false;
-        if (searching) filterRows(previousRow);
-        return true;
-    }
-
     bool key(Event const &event) {
-        if (event == Event::CtrlC) { perform({Action::quit}); return true; }
-        if (mode == Mode::search or mode == Mode::command) return input(event);
-        if (mode != Mode::normal) {
-            bool const up = event == Event::k or event == Event::ArrowUp;
-            bool const down = event == Event::j or event == Event::ArrowDown;
-            if (event == Event::Escape or ((mode == Mode::help or mode == Mode::settings or mode == Mode::actions) and event == Event::q))
-                perform({Action::back});
-            else if (mode == Mode::edit) {
-                if (event == Event::y) perform({Action::yes});
-                else if (event == Event::m) perform({Action::module});
-                else if (event == Event::n) perform({Action::no});
-            } else if (mode == Mode::discard) {
-                if (event == Event::y) perform({Action::discard});
-                else if (event == Event::n) perform({Action::back});
-            } else if (mode == Mode::help) {
-                if (event == Event::Character('?')) perform({Action::back});
-                else if (up or down) moveHelp(down, 1);
-            } else if (mode == Mode::actions or mode == Mode::settings) {
-                if (up or down) menuCursor = advance(menuCursor, mode == Mode::settings ? 1 : commands.size() - 1, 1, down);
-                else if (event == Event::Return or event == Event::Character(' '))
-                    perform({mode == Mode::actions ? commands[menuCursor].action : menuCursor == 0 ? Action::normalization : Action::animations});
-            }
-            return true;
-        }
-        if (event == Event::g) {
-            if (awaitingG) cursor = 0;
-            awaitingG = not awaitingG;
-            return true;
+        auto name = keyName(event);
+        if (mode == Mode::normal and name == "g") {
+            if (not awaitingG) { awaitingG = true; return true; }
+            name = "gg";
         }
         awaitingG = false;
-        for (auto const &item : commands) {
-            if (event.input() == item.key) { perform({item.action}); return true; }
-        }
-        if (event == Event::Character(' ')) perform({Action::actions});
-        else if (event == Event::Escape) { auto anchor = rowIndex(); filter.clear(); filterRows(anchor); tell(""); }
-        else if (visible.empty()) return false;
-        else if (event == Event::Return) perform({Action::edit});
-        else if (event == Event::n or event == Event::N) {
-            if (filter.empty()) tell("Use / to search first");
-            else cursor = (cursor + (event == Event::n ? 1 : visible.size() - 1)) % visible.size();
-        } else if (event == Event::G or event == Event::End or event.input() == "\x1b[4~") cursor = visible.size() - 1;
-        else if (event == Event::Home or event.input() == "\x1b[1~") cursor = 0;
-        else {
-            auto const page = pageSize(terminalSize());
-            bool const down = event == Event::j or event == Event::ArrowDown or event == Event::PageDown or event == Event::CtrlF or event == Event::CtrlD;
-            bool const up = event == Event::k or event == Event::ArrowUp or event == Event::PageUp or event == Event::CtrlB or event == Event::CtrlU;
-            if (not up and not down) return false;
-            auto const step = event == Event::CtrlD or event == Event::CtrlU ? std::max<std::size_t>(1, page / 2) :
-                event == Event::PageDown or event == Event::PageUp or event == Event::CtrlF or event == Event::CtrlB ? page : 1;
-            cursor = advance(cursor, visible.size() - 1, step, down);
-        }
+        if (auto const *item = shortcut(mode, name)) { perform({item->action}); return true; }
+        if (mode != Mode::search and mode != Mode::command) return mode != Mode::normal;
+        if (not event.is_character() or not std::ranges::all_of(event.input(), [](char c) { return c >= ' ' and c <= '~'; })) return false;
+        (mode == Mode::search ? filter : command) += event.input();
+        if (mode == Mode::search) filterRows(previousRow);
         return true;
     }
 

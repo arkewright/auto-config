@@ -36,8 +36,23 @@ bool contains(Frame const &frame, Target target) {
     return std::ranges::find(frame.cells, std::optional{target}) != frame.cells.end();
 }
 
+void checkBindings() {
+    for (auto const mode : {Mode::normal, Mode::search, Mode::command, Mode::edit, Mode::help, Mode::settings, Mode::discard, Mode::actions}) {
+        for (auto const &group : keyGroups) if (group.modes & modeBit(mode)) {
+            for (auto const &item : group.items) for (auto key : item.keys) if (not key.empty())
+                require(shortcut(mode, key) == &item, "each advertised key dispatches its action in that mode");
+        }
+    }
+    for (auto const &cmd : colonCommands) {
+        require(std::ranges::count(colonCommands, cmd.name, &ColonCommand::name) == 1, "each command has one meaning");
+        require(std::ranges::contains(commands, cmd.action, &Shortcut::action) or not cmd.label.empty(),
+                "command-only actions have their own help text");
+    }
+}
+
 void exercise() {
     using namespace std::chrono_literals;
+    checkBindings();
     Highlight highlight;
     require(highlight.phase() == 1.F, "idle editor starts settled");
     highlight.restart(true);
@@ -66,11 +81,13 @@ void exercise() {
               .changedCount = 0, .menuCursor = 0, .helpOffset = 0, .dirty = false, .changesOnly = false, .error = false,
               .awaitingG = false, .settings = {}, .filter = {}, .command = {}, .message = {}, .hover = {}, .phase = 1.F};
     ftxui::Terminal::SetColorSupport(ftxui::Terminal::TrueColor);
-    for (auto size : {Dimensions{120, 36}, Dimensions{80, 24}, Dimensions{52, 16}}) {
+    for (auto size : {Dimensions{120, 36}, Dimensions{80, 24}, Dimensions{52, 16}, Dimensions{32, 12}}) {
         view.mode = Mode::normal;
         view.phase = 1.F;
         auto const settled = render(view, size);
-        require(contains(settled, {Action::actions}), "actions reachable across layouts");
+        require(contains(settled, {Action::actions}) and contains(settled, {Action::help}), "actions and full shortcut guide stay reachable");
+        if (size.width >= 80) for (auto const &item : commands)
+            require(contains(settled, {item.action}), "regular layouts show every workspace command");
         auto const page = pageSize(size);
         require(page > 0 and page <= static_cast<std::size_t>(size.height), "bounded visible page");
         for (auto i : visible) {

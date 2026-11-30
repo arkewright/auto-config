@@ -53,6 +53,6 @@ if(BUILD_TESTING)
   if(TMUX_EXECUTABLE)
     add_test(NAME kcfg-editor-terminal COMMAND "${Python3_EXECUTABLE}" -I
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract.py" "$<TARGET_FILE:kcfg-plan>" --tmux
-      Contract.test_editor_in_terminal Contract.test_mouse_in_terminal)
+      Contract.test_editor_in_terminal Contract.test_mouse_in_terminal Contract.test_shortcut_hints_in_terminal)
   endif()
 endif()

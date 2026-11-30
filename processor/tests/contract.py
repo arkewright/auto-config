@@ -635,6 +635,74 @@ class Contract(unittest.TestCase):
     @unittest.skipUnless(
         INTERACTIVE and shutil.which("tmux"), "run with --tmux for PTY interaction"
     )
+    def test_shortcut_hints_in_terminal(self):
+        ui = Terminal(self)
+        ui.launch()
+        ui.resize(52, 16)
+        ui.send("s")
+        ui.shown("Draft saved")  # Transient messages must not hide the route to the full guide.
+        ui.shown("Space Actions")
+        ui.shown("? Help")
+        ui.click("Help")
+        ui.shown("Configuration editor help")
+        ui.resize(32, 12)
+
+        def page_at(start):
+            panel = ui.screen().stdout.partition("Configuration editor help")[2]
+            counter = re.search(rf"Lines {start}-(\d+) of (\d+)", panel)
+            if not counter:
+                return None
+            lines = [row.split("│")[1].strip() for row in panel[:counter.start()].splitlines()[1:-1]]
+            return int(counter[1]), int(counter[2]), lines
+
+        guide = {}
+        start = 1
+        while True:
+            end, total, lines = ui.wait(lambda start=start: page_at(start), f"help starting at line {start}")
+            self.assertEqual(len(lines), end - start + 1)
+            guide.update(enumerate(lines, start))
+            if end == total:
+                break
+            step = min(end - start + 1, total - end)
+            ui.send(*(["Down"] * step))
+            start += step
+        self.assertEqual(len(guide), total)
+        text = " ".join(" ".join(guide[i].split()) for i in range(1, total + 1))
+        for hint in ("i or Enter", "gg or Home", "G or End", "PgDn or Ctrl-f", "PgUp or Ctrl-b", "Ctrl-d", "Ctrl-u",
+                     "Ctrl-c", "Space Open action menu", "n Next match", "N Previous match", "Esc Clear search filter",
+                     ": Enter a command", ":wq or :apply", ":w Save draft", ":q! Discard", ":analyze", ":undo", ":settings",
+                     ":help", ":q Quit", "Backspace Delete last character", "Ctrl-u Clear input", "Enter or Space",
+                     "n or Esc Keep editing", "Esc or q or ? Close help", "LATE deferred"):
+            self.assertIn(hint, text)
+
+        ui.send("q", "End", "Enter")
+        ui.shown("Edit value")
+        ui.shown("CONFIG_USED")
+        ui.send("Escape")
+        ui.hidden("Edit value")
+        ui.send("Home", "/", "idleX", "BSpace")
+        ui.shown("1 matching options")
+        ui.send("C-u")
+        ui.shown("14 matching options")
+        ui.send("Escape")
+        ui.hidden("Find options")
+        ui.send(":")
+        ui.shown(":settings")
+        ui.shown("Backspace deletes")
+        ui.send("bad", "C-u", "analyze", "Enter")
+        ui.shown("Analysis complete")
+        ui.send("/", "C-c")
+        ui.shown("Discard unsaved edits?")
+        ui.shown("n/Esc Keep editing")
+        ui.send("n")
+        ui.hidden("Discard unsaved edits?")
+        ui.send(":q!", "Enter")
+        ui.wait(lambda: ui.screen().returncode != 0)
+        self.assertFalse(self.output.exists())
+
+    @unittest.skipUnless(
+        INTERACTIVE and shutil.which("tmux"), "run with --tmux for PTY interaction"
+    )
     def test_mouse_in_terminal(self):
         # Workspaces from the previous editor have only the normalization preference.
         self.output.with_suffix(".settings").write_text("check_normalization=on\n")
@@ -704,7 +772,7 @@ class Contract(unittest.TestCase):
         ui.mouse(64, first)
         ui.shown("CONFIG_ABSENT")
         ui.click("Actions")
-        ui.shown("Esc Back")
+        ui.shown("Esc/q Back")
         ui.click("Find", below="Actions")
         ui.shown("Find options")
         ui.send("unrelated", "Enter")
